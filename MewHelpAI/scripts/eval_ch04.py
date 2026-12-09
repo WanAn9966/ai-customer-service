@@ -39,6 +39,7 @@ from app.core.llm import get_chat_model
 from app.core.prompts import FAITHFULNESS_PROMPT, RAG_ANSWER_PROMPT
 from app.kb import milvus_client
 from app.tools.builtin import faq
+from scripts.quality_ranks import _groups, _ranks_per_group, _recall_at, _rr
 
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 _OUT_DIR = _ROOT / "data/ch04/reports"
@@ -96,45 +97,10 @@ def _log(msg=""):
 
 
 def _load():
-    return [json.loads(ln) for ln in open("tests/data/eval_ch04.jsonl")]
+    return [json.loads(ln) for ln in (_ROOT / "tests/data/eval_ch04.jsonl").read_text(encoding="utf-8").splitlines()]
 
 
 # ---------- 通用 ----------
-def _hit_rank(hits, expect_section):
-    """这一组证据里任意一个小节命中的最靠前名次;一条都没召回回 0。"""
-    for i, h in enumerate(hits):
-        sp = h.get("section_path", "") or ""
-        if any(w in sp for w in expect_section):
-            return i + 1
-    return 0
-
-
-def _groups(sample) -> list[list[str]]:
-    """统一成「必须都命中」的组列表:跨文档题一问要好几块知识,写在
-    expect_sections_all 里(组内是别名、任一命中即可);单证据题就是一个组。"""
-    groups = sample.get("expect_sections_all")
-    if groups:
-        return [g if isinstance(g, list) else [g] for g in groups]
-    return [sample["expect_section"]]
-
-
-def _ranks_per_group(hits, sample) -> list[int]:
-    return [_hit_rank(hits, g) for g in _groups(sample)]
-
-
-def _recall_at(ranks: list[int], k: int) -> float:
-    """Recall@k:这题需要的几块证据,有几成在前 k 条里。
-    单证据题就是老口径(0 或 1);跨文档题按组给部分分,凑齐才是 1.00。"""
-    return _mean([1.0 if 0 < r <= k else 0.0 for r in ranks])
-
-
-def _rr(ranks: list[int]) -> float:
-    """MRR:单证据题就是命中名次的倒数;跨文档题按「每块证据各自的名次倒数」取平均,
-    漏掉的那块记 0。不用「最后一块到位」的名次算,那样两块证据的题上限只有 0.5,
-    和单证据桶放进同一张图会被误读成检索变差了。"""
-    return _mean([(1.0 / r if r else 0.0) for r in ranks])
-
-
 def _norm(s: str) -> str:
     return "".join((s or "").split())  # 去所有空白,兼容"每 2 周"↔"每2周"
 
@@ -204,6 +170,11 @@ async def _deterministic(samples):
             rec = _mean([_recall_at(r, RECALL_K) for r in ranks])
             mrr = _mean([_rr(r) for r in ranks])
             by_bucket[b] = {"recall": round(rec, 3), "mrr": round(mrr, 3)}
+            if b == "E_multi":
+                by_bucket[b]["complete_at_5"] = {
+                    "hit": sum(all(0 < r <= RECALL_K for r in ranks_one) for ranks_one in ranks),
+                    "total": len(ranks),
+                }
             cov_bucket[b] = round(_mean(covs), 3)
             all_rec += [_recall_at(r, RECALL_K) for r in ranks]
             all_rr += [_rr(r) for r in ranks]
@@ -493,6 +464,19 @@ async def main():
         f"{BUCKET_LABEL.get(b, b)} {n}" for b, n in per.most_common()) + f"),策略 {STRATEGIES}")
     _log(f"检索并发 {RETR_CONCURRENCY} · 生成并发 {GEN_CONCURRENCY} · 单调用超时 {CALL_TIMEOUT:.0f}s\n")
     retrieval_data, coverage_data, HITS = await _deterministic(samples)
+    # Save the original retrieval order before generation rearranges the context.
+    _OUT_DIR.mkdir(parents=True, exist_ok=True)
+    evidence_path = _OUT_DIR / "rag_rankings.jsonl"
+    with evidence_path.open("w", encoding="utf-8") as evidence_file:
+        for strategy, by_id in HITS.items():
+            for sample in samples:
+                if sample["id"] not in by_id:
+                    continue
+                hits = by_id[sample["id"]]
+                record = {"strategy": strategy, "id": sample["id"], "bucket": sample["bucket"],
+                          "groups": _groups(sample), "ranks": _ranks_per_group(hits, sample),
+                          "hits": [{"id": h["id"], "section_path": h["section_path"]} for h in hits]}
+                evidence_file.write(json.dumps(record, ensure_ascii=False) + "\n")
     generation_data = None
     if SKIP_GEN:
         _log("\n[生成段跳过] --skip-gen:本轮只跑确定性两段,页面按「生成段未完成」显示。")
