@@ -49,6 +49,8 @@ uv run python -m scripts.quality_review calibrate --run <运行号> --human huma
 
 ## 2026-12-09 本机记录
 
-- 离线冒烟覆盖五条路由，5/5 个场景通过，包括真实中断、选单续跑和取消建单。该批次用固定模型与检索夹具。
+如有服务商账单，可在运行目录写 billing.json，包含 currency、price_version 和 charges 数组。每笔记录提供 request_id、cost、input_tokens、output_tokens。report 只计入与本次 calls.json 的 provider_request_id 匹配的费用。全部尝试均能唯一匹配时，将总费用除以全部成功尝试数。
+
+- 离线运行 20261209T085951Z-0fc14cab 覆盖五条路由，5/5 个场景通过，包括真实中断、选单续跑和取消建单。该批次用固定模型与检索夹具。用同一运行号恢复时跳过五个已落盘试验，自比较得到五对通过、零退化。
 - Milvus 专用快照 e1c8e28d1a7e6c5196f77d57b40cb6b2325b6c3e48bf622a91a3215558251d1d，检索运行 rag-60e1c54874e2。BM25 完成 240/240，Recall@5 为 0.9132，MRR 为 0.7832，跨文档完整命中 39/60。上游请求 0 次。
 - 线上解决率、生产并发容量、真实模型的 60 次会话成功率和 30 条人工一致率均需各自的测量记录。

@@ -159,6 +159,8 @@ def summarize(plan_rows, records):
         splits[p["split"]][status] += 1
         for turn in r.get("turns", []):
             e, obs = turn["step"]["expect"], turn["obs"]
+            if turn.get("execution_error"):
+                continue
             if "tools" in e:
                 tool["observed"] += 1
                 tool["correct"] += bool(obs["audits"]) and not any(

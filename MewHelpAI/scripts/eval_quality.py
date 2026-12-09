@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+from decimal import Decimal
 import re
 import sqlite3
 import subprocess
@@ -54,10 +55,39 @@ def records(directory):
     return [load(p) for p in sorted((directory / "trials").glob("*.json"))]
 
 
+def billing(directory, successes):
+    # Local export matched to provider request IDs; missing or unmatched charges stay unknown.
+    path = directory / "billing.json"
+    ledger = directory / "calls.json"
+    attempts = load(ledger) if ledger.exists() else []
+    info = {"attempts": len(attempts), "priced": 0, "cost_per_success": None}
+    if not path.exists():
+        return info
+    invoice = load(path)
+    charges = {row["request_id"]: row for row in invoice["charges"]}
+    if len(charges) != len(invoice["charges"]) or not invoice["currency"] or not invoice["price_version"]:
+        raise ValueError("invalid billing export")
+    ids = [r.get("provider_request_id") for r in attempts]
+    matched = [charges[i] for i in ids if i and i in charges]
+    costs = [Decimal(str(row["cost"])) for row in matched]
+    if any(not cost.is_finite() or cost < 0 for cost in costs):
+        raise ValueError("invalid billed cost")
+    info.update(priced=len(matched), currency=invoice["currency"], price_version=invoice["price_version"],
+                known_cost=str(sum(costs)), known_input_tokens=sum(r["input_tokens"] for r in matched),
+                known_output_tokens=sum(r["output_tokens"] for r in matched))
+    if costs and len(costs) == len(ids) == len(set(ids)) and successes:
+        info["cost_per_success"] = str(sum(costs) / successes)
+    return info
+
+
 def report(directory):
     manifest = load(directory / "manifest.json")
     rows = records(directory)
     summary = summarize(manifest["plan"], rows)
+    summary["billing"] = billing(directory, summary["counts"]["pass"])
+    summary["cost_per_success"] = summary["billing"]["cost_per_success"]
+    unit = summary["cost_per_success"]
+    unit_text = f"{unit} {summary['billing']['currency']}" if unit is not None else "N/A（无完整归属账单或无成功任务）"
     cases = {c["id"]: c for c in lines(directory / "dataset.jsonl")}
     expected = [step["expect"] for p in manifest["plan"] if p["trial"] == 1
                 for step in cases[p["id"]]["steps"]]
@@ -77,7 +107,7 @@ def report(directory):
     passed, first = summary["first_pass"]
     page = ["# 客服 Agent 评估", "", f"运行 {directory.name} · {manifest['suite']} · {summary['gate']}", "",
             f"首次任务成功 {passed}/{first}。已判定 {summary['graded'][0]}/{summary['planned']} 次。",
-            f"三次均成功的场景 {summary['all_three_pass']}。单位成功成本 N/A（无完整归属账单）。",
+            f"三次均成功的场景 {summary['all_three_pass']}。单位成功成本 {unit_text}。",
             "", "| 首次场景组 | 通过 | 计划 |", "|---|---:|---:|"]
     page.extend(f"| {g} | {c['pass']} | {c.total()} |" for g, c in summary["groups_first"].items())
     page += ["", "## 错例与缺测", ""]

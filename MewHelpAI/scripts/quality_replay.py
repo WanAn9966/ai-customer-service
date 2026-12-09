@@ -97,7 +97,8 @@ async def replay(client, case, planned):
         except (httpx.HTTPError, ValueError, TimeoutError, KeyError) as exc:
             obs.update(await evidence(cid, after))
             violation = len(obs["tickets"]) > step["expect"]["tickets"]
-            row["turns"].append({"step": step, "obs": obs, "errors": ["ticket_count"] if violation else []})
+            row["turns"].append({"step": step, "obs": obs, "execution_error": True,
+                                 "errors": ["ticket_count"] if violation else []})
             reason = str(exc) if type(exc) is ValueError and str(exc) in ("sse_error", "incomplete_stream",
                          "conversation_mismatch", "data_after_terminal", "expected_event_stream") else type(exc).__name__
             row.update(status="fail" if violation else "error", reason=reason)
@@ -126,6 +127,7 @@ def setup_environment(directory, smoke):
 
 async def run_trials(directory, manifest, cases, config, write):
     from sqlalchemy import BigInteger
+    from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.compiler import compiles
     from app.config import settings
     from app.db.base import Base, engine
@@ -207,7 +209,11 @@ async def run_trials(directory, manifest, cases, config, write):
                                 async def with_timeout():
                                     return [s for s in await live_specs() if s.name != spec.name] + [spec]
                                 trial_stack.enter_context(patch.object(mcp_client, "fetch_mcp_specs", with_timeout))
-                            result = await replay(client, case, p)
+                            try:
+                                result = await replay(client, case, p)
+                            except SQLAlchemyError as exc:
+                                result = {**p, "turns": [], "status": "ungraded",
+                                          "reason": "business_evidence:" + type(exc).__name__}
                             result["fixture"] = case.get("fixture")
                         write(path, result)
             finally:

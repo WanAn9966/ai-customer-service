@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from scripts.eval_quality import DATASET, compare, lines, write
+from scripts.eval_quality import DATASET, billing, compare, lines, write
 from scripts.quality_replay import parse_sse
 from scripts.quality_review import Claim, citation_score
 from scripts.quality_rag import rescore
@@ -29,6 +29,18 @@ def test_partial_multi_evidence():
     metrics = rescore(rows)["bm25"]
     assert metrics["recall_at_5"] == metrics["mrr"] == 0.5
     assert (metrics["E_complete"], metrics["E_total"]) == (0, 1)
+
+
+def test_cost_requires_full_attribution(tmp_path):
+    write(tmp_path / "calls.json", [{"provider_request_id": "r1"}, {"provider_request_id": "r2"}])
+    row = {"request_id": "r1", "cost": "0.12", "input_tokens": 10, "output_tokens": 2}
+    invoice = {"currency": "CNY", "price_version": "v1", "charges": [row]}
+    write(tmp_path / "billing.json", invoice)
+    assert billing(tmp_path, 1)["cost_per_success"] is None
+    invoice["charges"].append({**row, "request_id": "r2"})
+    write(tmp_path / "billing.json", invoice)
+    assert billing(tmp_path, 1)["cost_per_success"] == "0.24"
+    assert billing(tmp_path, 0)["cost_per_success"] is None
 
 
 @pytest.mark.parametrize("action", ["chat", "cancel", "confirm"])
