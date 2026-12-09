@@ -21,4 +21,5 @@ data/ch10/*
 data/*.log
 data/ch04/*.log
 /data/quality_eval/
+/data/perf_runs/
 /data/ch04/reports/rag_rankings.jsonl

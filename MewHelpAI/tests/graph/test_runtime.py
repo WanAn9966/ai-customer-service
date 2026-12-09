@@ -162,6 +162,7 @@ async def test_stream_turn_dedups_actions_before_emitting(monkeypatch, no_summar
 
 @pytest.mark.asyncio
 async def test_stream_turn_emits_interrupt_event(monkeypatch, no_summary_task):
+    persisted = []
     async def fake_create(uid): return 9
     async def fake_append(cid, role, content=None, **k): return 1
     monkeypatch.setattr(runtime.repository, "create_conversation", fake_create)
@@ -175,9 +176,14 @@ async def test_stream_turn_emits_interrupt_event(monkeypatch, no_summary_task):
             yield ("updates", {"fetch_order": None})
             yield ("updates", {"__interrupt__": (Intr(
                 {"type": "select_order", "orders": [{"order_id": "1001"}]}),)})
+            persisted.append(9)  # graph/checkpointer finishes after yielding the update
 
     monkeypatch.setattr(runtime, "get_graph", lambda: FakeGraph())
-    events = [e async for e in runtime.stream_turn("u1", "我要退款", None)]
+    events = []
+    async for event in runtime.stream_turn("u1", "我要退款", None):
+        if event["type"] == "interrupt":
+            assert persisted == [9]
+        events.append(event)
     intr = [e for e in events if e["type"] == "interrupt"]
     assert intr and intr[0]["kind"] == "select_order"
     assert intr[0]["orders"] == [{"order_id": "1001"}]

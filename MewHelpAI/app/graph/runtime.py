@@ -194,6 +194,7 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
     config = {"configurable": {"thread_id": str(cid)},
               "metadata": {"langfuse_session_id": str(cid)}}
     actions: list = []
+    pending_interrupt = None
     async for mode, chunk in get_graph().astream(
         stream_source, config, stream_mode=["messages", "updates"],
     ):
@@ -213,8 +214,10 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                 for k in ("orders", "preview"):
                     if payload.get(k) is not None:
                         ev[k] = payload[k]
-                yield ev
-                return
+                # Drain astream before exposing resume: LangGraph finishes checkpoint writes
+                # on stream exit. An immediate client resume must see the persisted interrupt.
+                pending_interrupt = ev
+                continue
             for node, upd in chunk.items():
                 if not isinstance(upd, dict):
                     continue
@@ -231,6 +234,9 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                             yield {"type": "tool", "name": name}
                 if upd.get("suggested_actions"):
                     actions.extend(upd["suggested_actions"])
+    if pending_interrupt is not None:
+        yield pending_interrupt
+        return
     if actions:
         yield {"type": "actions", "items": dedup_actions(actions)}
     yield {"type": "done", "conversation_id": cid}
