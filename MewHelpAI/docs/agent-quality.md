@@ -1,5 +1,7 @@
 # 本地客服 Agent 量化评估
 
+并发、首段文字延迟、吞吐与中断续跑的实测结果见[本机性能基线](agent-performance.md)。
+
 在 MewHelpAI 目录执行以下命令。Python 3.12 及以上，依赖见 uv.lock。使用现有虚拟环境时，可将 uv run python 换成 .venv\Scripts\python.exe。测试集、指标定义及任务拆分见[需求文档](superpowers/specs/2026-12-09-agent-quality-evaluation.md)和[开发计划](superpowers/plans/2026-12-09-agent-quality-evaluation.md)。
 
 ## 不调用云模型的验收
