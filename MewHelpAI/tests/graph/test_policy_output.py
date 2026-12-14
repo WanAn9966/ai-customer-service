@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import AIMessageChunk, HumanMessage
+from langchain_core.outputs import ChatGenerationChunk
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import BigInteger
 from sqlalchemy.ext.compiler import compiles
@@ -48,16 +48,22 @@ async def chat(client, text, cid=None):
 
 
 async def test_tool_draft_is_never_visible(client, monkeypatch):
+    chunks = []
+
     class DraftModel(SmokeModel):
-        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-            msg = AIMessage("基础费10元", tool_calls=[{
-                "name": "query_faq", "args": {"keyword": "新疆80元，会员免邮呢"}, "id": "1"
-            }]) if messages[-1].type == "human" else AIMessage("10元")
-            return ChatResult(generations=[ChatGeneration(message=msg)])
+        async def _astream(self, messages, **kwargs):
+            for text in ("基础费", "10元"):
+                chunks.append(text)
+                yield ChatGenerationChunk(message=AIMessageChunk(content=text))
+            chunks.append("query_faq")
+            yield ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=[{
+                "name": "query_faq", "args": '{"keyword":"新疆80元，会员免邮呢"}', "id": "1", "index": 0
+            }]))
 
     monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "物流", "confidence": 1}))
     monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: DraftModel())
     frames, terminal = await chat(client, "请帮忙查下配送规则")
+    assert chunks == ["基础费", "10元", "query_faq"]
     cid = terminal["conversation_id"]
     visible = "".join(f["delta"] for f in frames if "delta" in f)
     history = (await repository.list_messages(cid))[-1].content
@@ -121,6 +127,8 @@ async def test_untrusted_candidates_never_reach_evidence(client, monkeypatch, ve
     ("邮费差一点就免了，实际收多少", "", {"shipping.base"}),
     ("不满门槛时配送费用怎么算", "", {"shipping.base"}),
     ("退货运费谁承担", "", {"returns.shipping"}),
+    ("退货运费谁出，换货运费谁出", "", {"returns.shipping", "returns.exchange"}),
+    ("能退货吗，发货运费多少", "", {"returns.window", "returns.exclusions", "shipping.base"}),
     ("退货条件是什么，发货运费多少", "", {"returns.window", "returns.exclusions", "shipping.base"}),
 ])
 def test_policy_topics(raw, resolved, keys):
@@ -129,8 +137,11 @@ def test_policy_topics(raw, resolved, keys):
 
 
 async def test_partial_scope_and_crossed_threshold(client):
-    data = await query_faq.ainvoke({"keyword": "寄到内蒙古，附加费多少"})
-    assert "请提供" in data["evidence"] and data["citations"] == []
+    for address in ("寄到内蒙古", "内蒙古属于偏远吗", "内蒙古不属于偏远", "内蒙古是否已划为偏远"):
+        data = await query_faq.ainvoke({"keyword": address + "，附加费多少"})
+        assert "请提供" in data["evidence"] and data["citations"] == []
+    data = await query_faq.ainvoke({"keyword": "内蒙古已划为偏远地区的地址，附加费多少"})
+    assert "12 元" in data["evidence"]
     data = await query_faq.ainvoke({"keyword": "优惠前110元，实付90元，还能包邮吗"})
     assert "无法确认" in data["evidence"] and data["citations"] == []
 
@@ -139,3 +150,18 @@ async def test_missing_publication_never_quotes(monkeypatch):
     monkeypatch.setattr(policies, "current", AsyncMock(side_effect=policies.PolicyUnavailable))
     data = await query_faq.ainvoke({"keyword": "新疆的附加费多少"})
     assert not data["sufficient"] and not data["citations"] and "12" not in data["evidence"]
+
+
+@pytest.mark.parametrize("metadata", [
+    {"section_path": "适用范围"},
+    {"section_path": "历史 / 适用范围", "version": 0},
+    {"source": "returns-policy.md", "section_path": "新审核"},
+    {"source": "member-benefits.md", "section_path": "会员权益 / 积分怎么用", "version": 0},
+])
+def test_untrusted_section_without_keywords(metadata):
+    from app.graph.policy_answer import ordinary_hits
+
+    hit = {"question": "时限", "answer": "签收7天后不可退", **metadata}
+    product = {"question": "猫窝能水洗吗", "answer": "可以", "source": "product-faq.md",
+               "section_path": "商品与购物 FAQ / 猫窝是否可以机洗"}
+    assert ordinary_hits([hit, product]) == [product]

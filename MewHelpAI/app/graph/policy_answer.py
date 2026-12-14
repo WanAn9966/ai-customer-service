@@ -11,31 +11,38 @@ _FEE = r"运费|邮费|包邮|免邮|配送费|快递费|基础费|附加费|邮
 _REMOTE = r"新疆|西藏|内蒙古|偏远|附加|额外收|加收"
 _RETURN_FEE = r"退[回货换]|寄回|寄返|回寄|退件|换货|往返|退寄"
 _FOLLOWUP = r"那[项笔个些么]|这[项笔]|多少[钱元]|具体多少|收多少|怎么算|能抵|抵完|还要付|也一样|呢[？?]?$"
+# Milvus 旧行只保留标题路径。即使没有来源和版本，受管小节也不能回流为普通知识。
+_GOVERNED_SECTIONS = {
+    "退货退款政策", "适用范围", "退款时效", "换货运费", "退换货运费承担", "质量问题与保修",
+    "运输破损处理", "不支持退货的商品", "运费与包邮", "运费怎么算", "会员运费权益", "积分怎么用",
+}
 
 
 def topics(raw: str, resolved: str) -> set[str]:
     keys = set()
     for text in {raw, resolved}:
         text = re.sub(r"\s", "", text)
-        if re.search(r"运输破损|破损|摔坏|开箱视频", text):
-            keys.add("returns.damage")
-        if re.search(r"保修|质保|维修", text):
-            keys.add("returns.warranty")
-        if re.search(r"退款|到账|退回原", text) and "价保" not in text:
-            keys.add("returns.review")
-        if re.search(r"退货|退换货|无理由|能退|可以退|能不能退", text) and (
-                not re.search(_FEE, text) or re.search(r"退货条件|退货政策|无理由期限|几天内|能否退", text)):
-            keys.update(("returns.window", "returns.exclusions"))
-
+        return_context = ""
         for clause in re.split(r"[，,。！？!?；;]|以及|另外|还有", text):
-            if not re.search(_FEE, clause):
+            fee = re.search(_FEE, clause)
+            if re.search(r"破损|摔坏|开箱视频", clause):
+                keys.add("returns.damage")
+            if re.search(r"保修|质保|维修", clause):
+                keys.add("returns.warranty")
+            if re.search(r"退款|到账|退回原", clause) and "价保" not in clause:
+                keys.add("returns.review")
+            if re.search(r"退货|退换货|无理由|能退|可以退|能不能退", clause) and (
+                    not fee or re.search(r"退货条件|退货政策|无理由期限|几天内|能否退", clause)):
+                keys.update(("returns.window", "returns.exclusions"))
+            if re.search(_RETURN_FEE, clause):
+                return_context = "returns.exchange" if "换货" in clause else "returns.shipping"
+            elif re.search(r"发货|下单|寄出|包邮|基础|免邮|偏远", clause):
+                return_context = ""
+            if not fee:
                 continue
-            if re.search(_RETURN_FEE, clause) or (
-                re.search(_RETURN_FEE, text) and not re.search(r"发货|下单|寄出|包邮|基础|免邮|偏远", clause)
-            ):
-                keys.add("returns.exchange" if "换货" in text else "returns.shipping")
-                if not re.search(r"发货|下单|寄出|包邮|基础|免邮|偏远", clause):
-                    continue
+            if return_context:
+                keys.add(return_context)
+                continue
             member = re.search(r"会员|金卡|银卡|免邮券|免运费券", text)
             points = "积分" in text
             remote = re.search(_REMOTE, text)
@@ -75,9 +82,13 @@ def policy_input(raw: str, resolved: str, history: str = "") -> dict:
     text = raw if raw == resolved else raw + "\n" + resolved
     text = re.sub(r"[ \t]", "", text)
     facts = {}
-    if re.search(r"新疆|西藏|已划为偏远|属于偏远|偏远地区(?!吗)", text) and "内蒙古" not in text:
-        facts["remote"] = True
-    if re.search(r"内蒙古.*(?:已划为|属于|确定是)偏远", text):
+    if "内蒙古" in text:
+        # 改写不能代替用户确认，尤其不能把“属于偏远吗”改写成已确认的地址。
+        for part in re.split(r"[，,。；;]", re.sub(r"\s", "", raw)):
+            if (re.search(r"(?:已划为|确定是|确认是|属于)偏远(?:地区)?(?=的地址|的区域|$)", part)
+                    and not re.search(r"不|未|没|是否|可能|如果|疑问", part)):
+                facts["remote"] = True
+    elif re.search(r"新疆|西藏|已划为偏远|属于偏远|偏远地区(?!吗)", text):
         facts["remote"] = True
     amounts = re.search(r"(\d+(?:\.\d+)?)元.*?(?:券后|优惠后|折后|实付|减后|付了)\D*?(\d+(?:\.\d+)?)元", text)
     if amounts:
@@ -86,7 +97,16 @@ def policy_input(raw: str, resolved: str, history: str = "") -> dict:
 
 
 def ordinary_hits(hits: list[dict]) -> list[dict]:
-    return [h for h in hits if not topics(h["section_path"], h["question"] + " " + h["answer"])]
+    ordinary = []
+    for hit in hits:
+        path = hit["section_path"]
+        sections = re.split(r"\s*[/／>]\s*", path.strip())
+        if (hit.get("source") == "returns-policy.md" or hit.get("section") in _GOVERNED_SECTIONS
+                or _GOVERNED_SECTIONS.intersection(sections)):
+            continue
+        if not topics(path, hit["question"] + " " + hit["answer"]):
+            ordinary.append(hit)
+    return ordinary
 
 
 def render_policy(snapshot: PolicySnapshot, keys: set[str], facts: dict, at: datetime) -> dict:
