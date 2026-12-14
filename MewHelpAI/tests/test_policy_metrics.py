@@ -63,6 +63,59 @@ def test_diagnose_reads_sibling_manifest(tmp_path, ranking):
     assert report["missing"] == {"E1": [1, 0]}
 
 
+@pytest.mark.parametrize("field", ["snapshot", "dataset_sha256"])
+def test_diagnose_rejects_conflicting_inline_metadata(tmp_path, ranking, field):
+    path = tmp_path / "rankings.jsonl"
+    ranking[field] = "other"
+    path.write_text(json.dumps(ranking) + "\n", encoding="utf-8")
+    write(tmp_path / "manifest.json", {"snapshot": "s1", "dataset_sha256": "digest"})
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.quality_rag", "diagnose", str(path)],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and field in result.stderr and "E1" in result.stderr
+
+
+@pytest.mark.parametrize("hit", [{"section_path": "p"}, {"id": 1}])
+def test_ranking_requires_source_and_id(hit):
+    with pytest.raises(KeyError):
+        quality_rag._ranking([hit])
+
+
+@pytest.mark.asyncio
+async def test_run_records_routes_citations_and_misses(tmp_path, monkeypatch, ranking):
+    from app.kb import milvus_client
+
+    class Client:
+        def has_collection(self, name):
+            return True
+
+    sample = dict(ranking["sample"], query="如何清洗，多久更换", should_refuse=False,
+                  expect_points=["干擦", "三个月"])
+    data = tmp_path / "tests/data"
+    data.mkdir(parents=True)
+    (data / "eval_ch04.jsonl").write_text(json.dumps(sample), encoding="utf-8")
+    monkeypatch.setattr(quality_rag, "ROOT", tmp_path)
+    monkeypatch.setattr(quality_rag, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(milvus_client, "get_client", Client)
+    monkeypatch.setattr(milvus_client, "count", lambda *a: 3)
+    monkeypatch.setattr(milvus_client, "ensure_collection", lambda *a, **k: None)
+    monkeypatch.setattr(milvus_client, "bm25_search", lambda *a: [
+        {"id": i, "section_path": section, "answer": "干擦"} for i, section in enumerate(["alias", "x", "y"])
+    ])
+    cfg = {"snapshot": "s1", "collection": "quality_test"}
+    assert await quality_rag.run(cfg, ["bm25"], 0, fusion="rrf") == 0
+    directory, = tmp_path.glob("rag-*")
+    assert quality_rag.load(directory / "manifest.json")["fusion"] == "rrf"
+    row, = lines(directory / "rankings.jsonl")
+    assert [r["query"] for r in row["routes"]] == ["如何清洗", "多久更换", sample["query"]]
+    assert [h["id"] for h in row["routes"][0]["raw"]] == [0, 1, 2]
+    assert row["citations"] == [0, 2, 1] and row["elapsed_ms"] >= 0
+    assert row["ranks"] == [1, 0] and row["unmatched_points"] == ["三个月"]
+    assert row["calls"] == 0
+    assert quality_rag.load(directory / "summary.json")["metrics"]["bm25"]["misses"] == {"E1": [1, 0]}
+
+
 def test_policy_cases_valid_and_families_disjoint():
     cases = lines(ROOT / "tests/data/policy_cases_v1.jsonl")
     assert len({case["id"] for case in cases}) == len(cases)

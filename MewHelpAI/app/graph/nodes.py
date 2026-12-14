@@ -175,7 +175,10 @@ async def classify_intent(state) -> dict:
             "trace": {"intent": intent, "intent_confidence": conf, "route": route}}
 
 
-async def retrieve_knowledge(state) -> dict:
+_QUERY_KEYS = re.compile(r"[A-Za-z]+[A-Za-z0-9_-]*|\d+(?:\.\d+)?|不|没|未|无|非|别|勿|禁|否")
+
+
+async def retrieve_knowledge(state, *, fusion: str = "baseline") -> dict:
     """知识类强制检索(复用 ch03/04 检索器):产出编号证据 + 证据强弱信号。
     ch09 把 ch05 最简机械闸升级成正式置信度闸(四信号加权,阈值评估集校准),
     闸位不动:检索后、进 Agent 前。快照规则:只要走了检索就存 Top3 快照——
@@ -186,14 +189,20 @@ async def retrieve_knowledge(state) -> dict:
     inputs = policy_input(query_raw, state.get("resolved_query", ""))
     if inputs:
         return {**inputs, "trace": {"forced_rag": True}}
-    u = await query_understanding.understand(query_raw)
-    query = u["standard"]
-    bm25_text = query + (" " + " ".join(u["expanded"]) if u["expanded"] else "")
-
-    hits = await retrieval.search_knowledge(
-        query, strategy="hybrid_rerank", bm25_text=bm25_text)
+    if fusion == "baseline":
+        u = await query_understanding.understand(query_raw)
+        query = u["standard"]
+        bm25_text = query + (" " + " ".join(u["expanded"]) if u["expanded"] else "")
+        hits = await retrieval.search_knowledge(
+            query, strategy="hybrid_rerank", bm25_text=bm25_text)
+    else:
+        query = state["resolved_query"]
+        changed = _QUERY_KEYS.findall(query_raw) != _QUERY_KEYS.findall(query)
+        hits = await retrieval.search_knowledge(
+            query, fusion=fusion, original=query_raw if changed else None)
     hits = ordinary_hits(hits)
-    conf = compute_evidence_confidence(hits)
+    by_score = hits if fusion == "baseline" else sorted(hits, key=lambda h: h["rerank_score"], reverse=True)
+    conf = compute_evidence_confidence(by_score)
     base = {"evidence_confidence": conf.score,
             "retrieved_snapshot": snapshot_from_hits(hits)}
 
