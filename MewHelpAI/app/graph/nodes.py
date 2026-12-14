@@ -22,6 +22,7 @@ from app.core.prompts import (
     REFUND_JUDGE_HINT, SCRIPT_REPLY_CHITCHAT, SCRIPT_REPLY_OTHER,
 )
 from app.db import repository
+from app.graph.policy_answer import ordinary_hits, policy_input
 from app.graph.routing import INTENT_TO_ROUTE
 from app.tools import business, engine, registry
 
@@ -84,30 +85,20 @@ async def fetch_order(state) -> dict:
 
 
 async def retrieve_policy(state) -> dict:
-    """退款子流程强制检索政策:Query 扩写 3 条 → 多 query 各检索一次 → 按 chunk id 去重合并
-    (保留每 id 最高分)→ 按分降序拼编号证据。产出注入 main_agent 作「能不能退」的判据(README L194:
-    不让模型凭记忆答)。库里知识一份,扩写只在检索侧现查现用。"""
-    base = state.get("resolved_query") or _user_text(state)
-    od = state.get("order_data") or {}
-    seed = f"{base} {od.get('status', '')}".strip()
+    """选单后只保留检索计数，政策原句统一由后续节点读取当前发布版。"""
+    raw = _user_text(state)
+    query = state.get("resolved_query") or raw
+    seed = f"{query} {state['order_data'].get('status', '')}".strip()
     queries = await query_understanding.expand_queries(seed)
-
-    merged: dict = {}                       # chunk id -> 最高分 hit
+    ids = set()
     for q in queries:
-        for h in await retrieval.search_knowledge(q, strategy="hybrid_rerank", bm25_text=q):
-            cur = merged.get(h["id"])
-            if cur is None or h["rerank_score"] > cur["rerank_score"]:
-                merged[h["id"]] = h
-    ranked = sorted(merged.values(), key=lambda h: h["rerank_score"], reverse=True)
-    arranged = retrieval.arrange_head_tail(ranked)
-    citations = [
-        {"n": i + 1, "id": h["id"], "section_path": h["section_path"],
-         "question": h["question"], "answer": h["answer"], "content_type": h["content_type"]}
-        for i, h in enumerate(arranged)
-    ]
-    evidence = "\n".join(f"[{c['n']}] {c['question']}: {c['answer']}" for c in citations)
-    return {"evidence": evidence, "citations": citations,
-            "trace": {"retrieve_policy": {"queries": queries, "hits": len(ranked)}}}
+        hits = await retrieval.search_knowledge(q, strategy="hybrid_rerank", bm25_text=q)
+        ids.update(h["id"] for h in hits)
+    inputs = policy_input(raw, query)
+    keys = set(inputs.get("policy_keys", []))
+    keys.update(("returns.window", "returns.exclusions"))
+    return {"policy_keys": sorted(keys), "policy_facts": inputs.get("policy_facts", {}),
+            "trace": {"retrieve_policy": {"queries": queries, "hits": len(ids)}}}
 
 
 async def script_reply(state) -> dict:
@@ -168,14 +159,19 @@ async def resolve_reference(state) -> dict:
 
 async def classify_intent(state) -> dict:
     """意图四件套:八类 + confidence + 「其他」兜底。吃 resolved_query(空则回落原话)+ 最近历史
-    判当前意图(应对物流→退款→物流漂移)。把归属出口 route 落进 State(供 _agent_messages 判注入、
-    log 留痕;route_by_intent 条件边按同一 INTENT_TO_ROUTE 分流,单一来源不漂移)。"""
+    判当前意图。政策咨询走知识路，申请退款仍须选单。"""
     query = state.get("resolved_query") or _user_text(state)
-    r = await intent_mod.classify(query, _history_text(state))
+    history = _history_text(state)
+    r = await intent_mod.classify(query, history)
     intent, conf = r["intent"], r["confidence"]
     route = INTENT_TO_ROUTE.get(intent, "business")
+    raw = _user_text(state)
+    inputs = {} if intent in ("投诉", "人工") else policy_input(raw, query, history)
+    action = re.search(r"我要退|我想退|申请退|办理退|提交退|订单号|订单\s*\d{4,}", raw + " " + query)
+    if inputs and not (route == "refund_flow" and action):
+        route = "knowledge"
     tag_intent(intent, conf)   # ch09:意图进当前 trace 的 metadata+tag,Cost Control 按意图分堆
-    return {"intent": intent, "intent_confidence": conf, "route": route,
+    return {**inputs, "intent": intent, "intent_confidence": conf, "route": route,
             "trace": {"intent": intent, "intent_confidence": conf, "route": route}}
 
 
@@ -185,12 +181,18 @@ async def retrieve_knowledge(state) -> dict:
     闸位不动:检索后、进 Agent 前。快照规则:只要走了检索就存 Top3 快照——
     闸不过随落池写库;闸都过留在 state 供事后 👎 回捞(踩的往往是「检到了但答砸」)。"""
     query_raw = _user_text(state)
+    if state.get("policy_keys"):
+        return {"trace": {"forced_rag": True}}
+    inputs = policy_input(query_raw, state.get("resolved_query", ""))
+    if inputs:
+        return {**inputs, "trace": {"forced_rag": True}}
     u = await query_understanding.understand(query_raw)
     query = u["standard"]
     bm25_text = query + (" " + " ".join(u["expanded"]) if u["expanded"] else "")
 
     hits = await retrieval.search_knowledge(
         query, strategy="hybrid_rerank", bm25_text=bm25_text)
+    hits = ordinary_hits(hits)
     conf = compute_evidence_confidence(hits)
     base = {"evidence_confidence": conf.score,
             "retrieved_snapshot": snapshot_from_hits(hits)}
@@ -317,6 +319,8 @@ async def main_agent(state, config=None) -> dict:
     注:streaming=True 下 ChatOpenAI 默认不回传 usage_metadata;usage 回传已在
     get_chat_model 统一收口(ch09 stream_usage=True),这里不再单独 bind。"""
     specs = await registry.get_all_specs()   # ch08 现问现拿:内置+MCP 合并清单,每轮现拉
+    if state.get("evidence_strong"):
+        specs = [s for s in specs if s.name not in ("query_faq", "submit_refund")]
     model = get_chat_model(streaming=True).bind_tools([s.tool for s in specs])
     msgs = _agent_messages(state)
     _log_model_context(state, msgs)   # ch07:摘要+滑窗进日志,验收 tail -f 可见
@@ -329,9 +333,16 @@ async def main_agent(state, config=None) -> dict:
     logger.info("agent_step conv=%s step=%s input=%s cache_read=%s total=%s",
                 state.get("conversation_id"), state.get("steps", 0) + 1,
                 usage.get("input_tokens", 0), cached, used)
-    return {"messages": [ai],
-            "steps": state.get("steps", 0) + 1,
-            "tokens_used": state.get("tokens_used", 0) + used}
+    usage_update = {"steps": state.get("steps", 0) + 1, "tokens_used": state.get("tokens_used", 0) + used}
+    # 工具选择前模型可能已生成报价。受管调用直接转入政策节点，草稿不进入 checkpoint。
+    faq = " ".join(str(tc["args"].get("keyword", "")) for tc in ai.tool_calls if tc["name"] == "query_faq")
+    if faq or (not state.get("evidence_strong") and not ai.tool_calls):
+        inputs = policy_input(_user_text(state) if faq else "", faq or ai.text)
+        if inputs:
+            return {**usage_update, **inputs}
+    if ai.tool_calls:
+        ai = ai.model_copy(update={"content": ""})
+    return {**usage_update, "messages": [ai]}
 
 
 async def agent_tools(state) -> dict:
@@ -412,6 +423,8 @@ def resolve_answer(state) -> str:
     if state.get("answer"):
         return state["answer"]
     for m in reversed(state.get("messages", [])):
+        if isinstance(m, HumanMessage):
+            break
         if isinstance(m, AIMessage):
             content = m.content
             if isinstance(content, str):

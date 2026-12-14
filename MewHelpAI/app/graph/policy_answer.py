@@ -1,0 +1,143 @@
+"""识别受管主题。向量片段只作候选，所有金额与引用均取自一次发布快照。"""
+import re
+from datetime import datetime, timezone
+
+from langchain_core.messages import AIMessage
+
+from app.core.policy import PolicySnapshot, resolve
+from app.db import base, policies
+
+_FEE = r"运费|邮费|包邮|免邮|配送费|快递费|基础费|附加费|邮资|运价|额外收费"
+_REMOTE = r"新疆|西藏|内蒙古|偏远|附加|额外收|加收"
+_RETURN_FEE = r"退[回货换]|寄回|寄返|回寄|退件|换货|往返|退寄"
+_FOLLOWUP = r"那[项笔个些么]|这[项笔]|多少[钱元]|具体多少|收多少|怎么算|能抵|抵完|还要付|也一样|呢[？?]?$"
+
+
+def topics(raw: str, resolved: str) -> set[str]:
+    keys = set()
+    for text in {raw, resolved}:
+        text = re.sub(r"\s", "", text)
+        if re.search(r"运输破损|破损|摔坏|开箱视频", text):
+            keys.add("returns.damage")
+        if re.search(r"保修|质保|维修", text):
+            keys.add("returns.warranty")
+        if re.search(r"退款|到账|退回原", text) and "价保" not in text:
+            keys.add("returns.review")
+        if re.search(r"退货|退换货|无理由|能退|可以退|能不能退", text) and (
+                not re.search(_FEE, text) or re.search(r"退货条件|退货政策|无理由期限|几天内|能否退", text)):
+            keys.update(("returns.window", "returns.exclusions"))
+
+        for clause in re.split(r"[，,。！？!?；;]|以及|另外|还有", text):
+            if not re.search(_FEE, clause):
+                continue
+            if re.search(_RETURN_FEE, clause) or (
+                re.search(_RETURN_FEE, text) and not re.search(r"发货|下单|寄出|包邮|基础|免邮|偏远", clause)
+            ):
+                keys.add("returns.exchange" if "换货" in text else "returns.shipping")
+                if not re.search(r"发货|下单|寄出|包邮|基础|免邮|偏远", clause):
+                    continue
+            member = re.search(r"会员|金卡|银卡|免邮券|免运费券", text)
+            points = "积分" in text
+            remote = re.search(_REMOTE, text)
+            if member:
+                keys.add("shipping.member")
+            if points:
+                keys.add("shipping.points")
+            if remote:
+                keys.add("shipping.remote")
+            threshold = re.search(r"包邮|免邮|免运费", clause)
+            if (threshold and not (member or points)) or re.search(r"满多少|包邮线", clause):
+                keys.add("shipping.threshold")
+            amount = re.search(r"\d+元|多少元|抵多少|抵完|全抵|抵清|够不够|金额|一共|总共|合计|总额|差一点|不满|未满|没到", text)
+            if (member or points) and not amount:
+                continue
+            if remote and not member and re.search(r"附加|额外|加收", text) and not re.search(
+                    r"基础|一共|合计|总[额共]|分别|没到|不满|未满", text):
+                continue
+            if not threshold or re.search(r"基础|没到|差一点|不满|未满|低于|不足", text) or member or points:
+                keys.add("shipping.base")
+    return keys
+
+
+def policy_input(raw: str, resolved: str, history: str = "") -> dict:
+    keys = topics(raw, resolved)
+    if not keys and re.search(_FOLLOWUP, raw) and not re.search(r"型号|商品|尺寸|价格|[A-Za-z]-", raw):
+        for line in reversed(history.splitlines()):
+            keys = topics(line, "")
+            if keys:
+                if "shipping.base" in keys and "门槛" not in raw:
+                    keys.discard("shipping.threshold")
+                break
+            if line.startswith("用户:"):
+                break
+    if not keys:
+        return {}
+    text = raw if raw == resolved else raw + "\n" + resolved
+    text = re.sub(r"[ \t]", "", text)
+    facts = {}
+    if re.search(r"新疆|西藏|已划为偏远|属于偏远|偏远地区(?!吗)", text) and "内蒙古" not in text:
+        facts["remote"] = True
+    if re.search(r"内蒙古.*(?:已划为|属于|确定是)偏远", text):
+        facts["remote"] = True
+    amounts = re.search(r"(\d+(?:\.\d+)?)元.*?(?:券后|优惠后|折后|实付|减后|付了)\D*?(\d+(?:\.\d+)?)元", text)
+    if amounts:
+        facts.update(order_amount=float(amounts[1]), paid_amount=float(amounts[2]))
+    return {"policy_keys": sorted(keys), "policy_facts": facts}
+
+
+def ordinary_hits(hits: list[dict]) -> list[dict]:
+    return [h for h in hits if not topics(h["section_path"], h["question"] + " " + h["answer"])]
+
+
+def render_policy(snapshot: PolicySnapshot, keys: set[str], facts: dict, at: datetime) -> dict:
+    lines, citations = [], []
+    trace = {"version": snapshot.version, "at": at.isoformat(), "rulings": {}, "excluded": []}
+    for key in sorted(keys):
+        ruling = resolve(snapshot, key, facts, at)
+        trace["rulings"][key] = ruling.status
+        for c in snapshot.clauses:
+            if c["key"] == key and not any(r["quote"] == c["quote"] and r["source"] == c["source"]
+                                          for r in ruling.refs):
+                trace["excluded"].append({"source": c["source"], "key": key, "review": c["review"],
+                                          "reason": ruling.status if not ruling.refs else "not_applicable"})
+        if ruling.status == "NEED_INFO":
+            lines.append("请提供收货地区，并确认地址是否在偏远地区范围内。")
+            continue
+        if ruling.status != "ACTIVE":
+            name = {"shipping.base": "基础运费金额", "shipping.threshold": "是否包邮",
+                    "shipping.remote": "偏远地区附加费", "shipping.points": "积分抵扣规则",
+                    "shipping.member": "会员免邮权益"}.get(key, "该售后规则")
+            lines.append(f"目前无法确认{name}，请联系人工客服核实。")
+            continue
+        refs = ""
+        for ref in ruling.refs:
+            n = len(citations) + 1
+            citations.append({"n": n, "id": f"{snapshot.version}:{key}:{ref['source']}",
+                              "section_path": ref["section"], "question": ref["section"],
+                              "answer": ref["quote"], "content_type": "policy", "key": key,
+                              "version": snapshot.version, "source": ref["source"]})
+            refs += f"[{n}]"
+        value = ruling.value
+        claim = {
+            "shipping.base": f"未达到包邮门槛时，基础运费为 {value} 元。",
+            "shipping.threshold": f"包邮门槛为 {value} 元。",
+            "shipping.member": "会员免运费权益可抵扣基础运费，不能抵扣偏远地区附加费。",
+            "shipping.remote": f"偏远地区另收 {value} 元附加运费，不参与包邮。",
+            "returns.review": "退货商品经平台核验通过后，退款原路退回。具体到账时间取决于支付渠道。",
+        }.get(key, ruling.refs[0]["quote"])
+        lines.append(f"{claim} {refs}")
+    trace["citations"] = [c["id"] for c in citations]
+    return {"answer": "\n".join(lines), "citations": citations, "trace": {"policy": trace}}
+
+
+async def policy_answer(state: dict) -> dict:
+    try:
+        async with base.async_session() as session:
+            snapshot = await policies.current(session)
+    except policies.PolicyUnavailable:
+        result = {"answer": "目前无法确认有效政策，请联系人工客服核实。", "citations": [],
+                  "trace": {"policy": {"status": "UNAVAILABLE"}}, "policy_version": None}
+    else:
+        result = render_policy(snapshot, set(state["policy_keys"]), state["policy_facts"], datetime.now(timezone.utc))
+        result["policy_version"] = snapshot.version
+    return {**result, "messages": [AIMessage(result["answer"])]}

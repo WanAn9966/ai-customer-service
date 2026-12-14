@@ -134,6 +134,7 @@ async def run_trials(directory, manifest, cases, config, write):
     from app.graph import runtime
     from app.main import app
     from app.tools import registry
+    from scripts.quality_smoke import seed_policy
 
     @compiles(BigInteger, "sqlite")
     def sqlite_bigint(element, compiler, **kw):
@@ -165,6 +166,7 @@ async def run_trials(directory, manifest, cases, config, write):
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+        await seed_policy()
         registry.scan_builtin()
         with ExitStack() as stack:
             if smoke:

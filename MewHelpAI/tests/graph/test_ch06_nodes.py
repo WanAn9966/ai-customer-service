@@ -129,7 +129,7 @@ def test_list_user_orders_stable_and_queryable():
 async def test_retrieve_policy_expands_dedups_merges(monkeypatch):
     async def fake_expand(q):
         return ["退货政策", "无理由退换货", "退货时限"]
-    # 三条 query 各自召回:id=1 在两条里出现(取高分 0.9),id=2 只在一条
+    # 三条 query 各自召回:id=1 在两条里出现,id=2 只在一条
     per_query = {
         "退货政策": [{"id": 1, "question": "退货", "answer": "7天无理由", "rerank_score": 0.7,
                      "section_path": "政策/退货", "content_type": "policy"}],
@@ -143,14 +143,11 @@ async def test_retrieve_policy_expands_dedups_merges(monkeypatch):
         return per_query.get(q, [])
     monkeypatch.setattr(nodes.query_understanding, "expand_queries", fake_expand)
     monkeypatch.setattr(nodes.retrieval, "search_knowledge", fake_search)
-    monkeypatch.setattr(nodes.retrieval, "arrange_head_tail", lambda h: h)
 
     out = await nodes.retrieve_policy({"resolved_query": "这个订单能退吗",
                                        "order_data": {"status": "已签收"}})
-    assert len(out["citations"]) == 2                    # id=1 去重(取 0.9)+ id=2
-    ids = [c["id"] for c in out["citations"]]
-    assert ids == [1, 2]                                 # 按 rerank_score 降序(0.9, 0.6)
-    assert "[1]" in out["evidence"] and "[2]" in out["evidence"]
+    assert "citations" not in out and "evidence" not in out  # 候选未审核，禁止原样引用
+    assert "returns.window" in out["policy_keys"]
     assert out["trace"]["retrieve_policy"]["hits"] == 2
     assert out["trace"]["retrieve_policy"]["queries"] == ["退货政策", "无理由退换货", "退货时限"]
 

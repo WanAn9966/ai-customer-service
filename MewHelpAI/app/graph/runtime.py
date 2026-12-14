@@ -16,15 +16,16 @@ from app.config import settings
 from app.core import budget, memory
 from app.db import repository
 from app.graph.build import build_graph
+from app.graph.nodes import resolve_answer
 
 logger = logging.getLogger(__name__)
 
 # 会流式吐答复 token 的节点(其余节点的模型调用 token 不进 delta)
 ANSWER_NODES = {"main_agent"}
 # 确定性节点把答复写在 state['answer'],整块作为 delta 吐出
-DETERMINISTIC_ANSWER_NODES = {"script_reply", "complaint_reply", "fallback_reply"}
-# 产出编号引用的检索节点(知识路 retrieve_knowledge + 退款政策路 retrieve_policy)
-CITATION_NODES = {"retrieve_knowledge", "retrieve_policy"}
+DETERMINISTIC_ANSWER_NODES = {"script_reply", "complaint_reply", "fallback_reply", "policy_answer"}
+# 只放行商品证据与发布版政策原句
+CITATION_NODES = {"retrieve_knowledge", "policy_answer"}
 
 _graph = None
 _cm = None  # AsyncSqliteSaver context manager,持有以免被 GC
@@ -113,6 +114,7 @@ def _graph_input(user_id: str, message: str, cid: int, msg_id: int,
             "evidence_confidence": 0.0, "fallback_source": "", "retrieved_snapshot": [],
             "resolved_query": "", "intent_confidence": 0.0,
             "order_id": "", "order_data": {},
+            "policy_version": None, "policy_keys": [], "policy_facts": {},
             "summary": summary, "summary_upto_msg_id": summary_upto,
             "layer1_from_msg_id": layer1_from,
             "trace": None}  # merge 通道:None=重置哨兵(见 merge_dict),清上一轮 trace 残留
@@ -195,12 +197,13 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
               "metadata": {"langfuse_session_id": str(cid)}}
     actions: list = []
     pending_interrupt = None
+    direct = False
     async for mode, chunk in get_graph().astream(
         stream_source, config, stream_mode=["messages", "updates"],
     ):
         if mode == "messages":
             msg, meta = chunk
-            if meta.get("langgraph_node") in ANSWER_NODES:
+            if direct and meta.get("langgraph_node") in ANSWER_NODES:
                 text = msg.content if isinstance(msg.content, str) else ""
                 if text:
                     yield {"type": "delta", "text": text}
@@ -221,10 +224,16 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
             for node, upd in chunk.items():
                 if not isinstance(upd, dict):
                     continue
-                if node in DETERMINISTIC_ANSWER_NODES and upd.get("answer"):
-                    yield {"type": "delta", "text": upd["answer"]}
+                if node == "retrieve_knowledge":
+                    direct = bool(upd.get("evidence_strong"))
                 if node in CITATION_NODES and upd.get("citations"):
                     yield {"type": "citations", "items": upd["citations"]}
+                if node in DETERMINISTIC_ANSWER_NODES and upd.get("answer"):
+                    yield {"type": "delta", "text": upd["answer"]}
+                # 可能调用政策工具时，等该步结束再从完整消息读取定稿。
+                if node == "main_agent" and not direct and upd.get("messages"):
+                    if not upd["messages"][-1].tool_calls:
+                        yield {"type": "delta", "text": resolve_answer(upd)}
                 if node == "agent_tools":
                     for m in upd.get("messages", []):
                         name = getattr(m, "name", None)

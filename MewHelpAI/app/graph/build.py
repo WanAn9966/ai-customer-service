@@ -5,7 +5,8 @@
 from langgraph.graph import END, START, StateGraph
 
 from app.graph import nodes
-from app.graph.routing import confidence_gate, route_by_intent, should_continue
+from app.graph.policy_answer import policy_answer
+from app.graph.routing import confidence_gate, should_continue
 from app.graph.state import ConversationState
 
 
@@ -23,29 +24,34 @@ def _builder() -> StateGraph:
     b.add_node("fallback_reply", nodes.fallback_reply)
     b.add_node("fetch_order", nodes.fetch_order)
     b.add_node("retrieve_policy", nodes.retrieve_policy)
+    b.add_node("policy_answer", policy_answer)
     b.add_node("log", nodes.log_node)
 
     # 骨架:消解 → 意图 → 分流
     b.add_edge(START, "resolve_reference")
     b.add_edge("resolve_reference", "classify_intent")
-    b.add_conditional_edges("classify_intent", route_by_intent, {
+    b.add_conditional_edges("classify_intent", lambda s: s["route"], {
         "escalate": "complaint_reply",
         "fallback_script": "script_reply",
         "knowledge": "retrieve_knowledge",
         "refund_flow": "fetch_order",
         "business": "main_agent",
     })
-    # 退款子流程确定性链:取单 → 检索政策 → 交主力 Agent 判能不能退
+    # 选单后按当前发布版提供政策
     b.add_edge("fetch_order", "retrieve_policy")
-    b.add_edge("retrieve_policy", "main_agent")
+    b.add_edge("retrieve_policy", "policy_answer")
+    b.add_edge("policy_answer", "log")
     # 知识路:检索 → 生成前证据闸
-    b.add_edge("retrieve_knowledge", "confidence_check")
+    b.add_conditional_edges("retrieve_knowledge",
+                            lambda s: "policy_answer" if s.get("policy_keys") else "confidence_check",
+                            ["policy_answer", "confidence_check"])
     b.add_conditional_edges("confidence_check", confidence_gate, {
         "strong": "main_agent",
         "weak": "fallback_reply",
     })
     # 主力 Agent ReAct 环
-    b.add_conditional_edges("main_agent", should_continue, {
+    b.add_conditional_edges("main_agent", lambda s: "policy" if s.get("policy_keys") else should_continue(s), {
+        "policy": "policy_answer",
         "continue": "agent_tools",
         "stop": "log",
     })

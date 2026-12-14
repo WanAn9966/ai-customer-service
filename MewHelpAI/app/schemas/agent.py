@@ -27,6 +27,7 @@ class ToolResultView(BaseModel):
 class AgentResponse(BaseModel):
     conversation_id: int
     answer: str
+    citations: list[dict]
     tool_calls: list[ToolCallView]
     tool_results: list[ToolResultView]
     suggested_actions: list = Field(default_factory=list)

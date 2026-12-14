@@ -1,10 +1,24 @@
 """Offline upstream substitutes. The production graph, HTTP routes, tool engine and DB run normally."""
+import json
+from pathlib import Path
 from uuid import uuid4
 from unittest.mock import AsyncMock, patch
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+
+
+async def seed_policy():
+    """只在离线工具的独立 SQLite 库内初始化，续跑保留原发布版。"""
+    from app.db import base, policies
+    from app.db.models import PolicyHead
+
+    async with base.async_session() as session:
+        if await session.get(PolicyHead, 1) is not None:
+            return
+    path = Path(__file__).resolve().parents[1] / "data/policies/support-v1.json"
+    await policies.publish(json.loads(path.read_text(encoding="utf-8")), None)
 
 
 class SmokeModel(BaseChatModel):

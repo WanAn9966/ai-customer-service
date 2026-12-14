@@ -5,7 +5,7 @@
 import logging
 
 from fastapi import APIRouter, HTTPException
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.graph import runtime
@@ -19,7 +19,9 @@ router = APIRouter()
 def _views_from_state(state):
     """从终态 messages 重建工具调用/结果轨迹(供评估/单测看模型选了什么工具)。"""
     calls, results = [], []
-    for m in state.get("messages", []):
+    messages = state.get("messages", [])
+    start = next((i + 1 for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage)), 0)
+    for m in messages[start:]:
         if isinstance(m, AIMessage) and m.tool_calls:
             for tc in m.tool_calls:
                 calls.append(ToolCallView(id=tc["id"], name=tc["name"], args=tc["args"]))
@@ -48,6 +50,7 @@ async def run_agent(req: AgentRequest) -> AgentResponse:
     return AgentResponse(
         conversation_id=out["conversation_id"],
         answer=resolve_answer(state),
+        citations=state["citations"],
         tool_calls=calls,
         tool_results=results,
         suggested_actions=runtime.dedup_actions(state.get("suggested_actions", [])),

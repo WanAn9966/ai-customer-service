@@ -24,7 +24,7 @@ def serve(directory, model, ollama_port):
     from app.core.llm import get_chat_model
     from app.graph import nodes
     from app.main import app
-    from scripts.quality_smoke import install
+    from scripts.quality_smoke import install, seed_policy
 
     @compiles(BigInteger, "sqlite")
     def bigint(element, compiler, **kw):
@@ -36,6 +36,7 @@ def serve(directory, model, ollama_port):
     async def lifespan(application):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+        await seed_policy()
         with ExitStack() as stack:
             install(stack)
             if model:

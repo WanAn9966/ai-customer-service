@@ -1,0 +1,141 @@
+"""走真实图和 HTTP 边界，只有上游和持久库隔离。"""
+import json
+import re
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.checkpoint.memory import InMemorySaver
+from sqlalchemy import BigInteger
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.db import base, policies, repository
+from app.graph import nodes, runtime
+from app.main import app
+from app.tools.builtin.faq import query_faq
+from scripts.quality_replay import parse_sse
+from scripts.quality_smoke import SmokeModel, install
+
+
+@pytest.fixture
+async def client(tmp_path, monkeypatch):
+    @compiles(BigInteger, "sqlite")
+    def bigint(element, compiler, **kw):
+        return "INTEGER"
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/test.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(base.Base.metadata.create_all)
+    monkeypatch.setattr(base, "async_session", async_sessionmaker(engine, expire_on_commit=False))
+    await policies.publish(json.loads(Path("data/policies/support-v1.json").read_text("utf-8")), None)
+    monkeypatch.setattr(runtime, "_graph", runtime.build_graph(InMemorySaver()))
+    monkeypatch.setattr(runtime.summarizer, "maybe_schedule_summary", AsyncMock())
+    with ExitStack() as stack:
+        install(stack)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+    await engine.dispose()
+
+
+async def chat(client, text, cid=None):
+    return parse_sse(await client.post("/api/chat", json={
+        "user_id": "u1", "message": text, "conversation_id": cid}))
+
+
+async def test_tool_draft_is_never_visible(client, monkeypatch):
+    class DraftModel(SmokeModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            msg = AIMessage("基础费10元", tool_calls=[{
+                "name": "query_faq", "args": {"keyword": "新疆80元，会员免邮呢"}, "id": "1"
+            }]) if messages[-1].type == "human" else AIMessage("10元")
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "物流", "confidence": 1}))
+    monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: DraftModel())
+    frames, terminal = await chat(client, "请帮忙查下配送规则")
+    cid = terminal["conversation_id"]
+    visible = "".join(f["delta"] for f in frames if "delta" in f)
+    history = (await repository.list_messages(cid))[-1].content
+    assert not re.search(r"(?<!\d)(6|10)\s*元", str(frames) + history + str(await runtime._final_state(cid)))
+    assert history == visible
+    assert "12 元" in visible and "无法确认" in visible
+
+
+async def test_stream_and_agent_share_published_sources(client):
+    text = "新疆80元，会员免邮呢"
+    frames, _ = await chat(client, text)
+    result = (await client.post("/api/agent", json={"user_id": "u1", "message": text})).json()
+    assert result["answer"] == "".join(f["delta"] for f in frames if "delta" in f)
+    assert result["citations"] == next(f["items"] for f in frames if f.get("event") == "citations")
+    assert {c["key"] for c in result["citations"]} == {"shipping.member", "shipping.remote"}
+    assert all(c["version"] == 1 and c["source"] for c in result["citations"])
+    assert "无法确认" in result["answer"] and "12 元" in result["answer"]
+
+
+async def test_followup_reads_new_release_then_product_resets(client):
+    _, done = await chat(client, "这单80元的基础邮费怎么收？")
+    cid = done["conversation_id"]
+    async with base.async_session() as session:
+        clauses = (await policies.current(session)).clauses
+    clauses[0]["review"] = "approved"
+    await policies.publish({"clauses": clauses}, 1)
+    followup, _ = await chat(client, "那项具体多少钱？", cid)
+    assert any("6 元" in f.get("delta", "") for f in followup)
+    product, _ = await chat(client, "MH-LP100 支持远程监控吗", cid)
+    assert any("远程监控" in f.get("delta", "") for f in product)
+    state = await runtime._final_state(cid)
+    assert state["policy_keys"] == [] and state["policy_version"] is None
+    assert "6 元" not in str(product)
+
+
+async def test_summary_only_followup(client):
+    cid = await repository.create_conversation("u1")
+    state = runtime._graph_input("u1", "那笔具体多少？", cid, 1, "用户问过基础运费，旧报价10元", 1)
+    events = [e async for e in runtime._stream_events(cid, state)]
+    assert "无法确认" in str(events) and "10元" not in str(events)
+
+
+@pytest.mark.parametrize("version", [None, 0])
+async def test_untrusted_candidates_never_reach_evidence(client, monkeypatch, version):
+    bad = {"id": 99, "section_path": "新审核", "question": "猫窝", "answer": "基础运费10元",
+           "content_type": "faq", "rerank_score": 1.0, "version": version}
+    monkeypatch.setattr(nodes.retrieval, "search_knowledge", AsyncMock(return_value=[bad]))
+    for query in ("基础邮费多少", "MH-猫窝尺寸"):
+        state = {"messages": [HumanMessage(query)], "resolved_query": query}
+        assert "10元" not in str(await nodes.retrieve_knowledge(state))
+        assert "10元" not in str(await query_faq.ainvoke({"keyword": query, "category": "错类别"}))
+    refund = await nodes.retrieve_policy({"resolved_query": "退货运费谁出", "order_data": {}})
+    assert "10元" not in str(refund)
+
+
+@pytest.mark.parametrize(("raw", "resolved", "keys"), [
+    ("寄回运费谁付，发货的邮费怎么算", "", {"returns.shipping", "shipping.base"}),
+    ("价保能补差吗", "", set()),
+    ("新疆会员免邮能抵多少元？附加费呢？", "", {"shipping.remote", "shipping.member", "shipping.base"}),
+    ("还要加钱吗", "寄到西藏的附加费多少", {"shipping.remote"}),
+    ("邮费差一点就免了，实际收多少", "", {"shipping.base"}),
+    ("不满门槛时配送费用怎么算", "", {"shipping.base"}),
+    ("退货运费谁承担", "", {"returns.shipping"}),
+    ("退货条件是什么，发货运费多少", "", {"returns.window", "returns.exclusions", "shipping.base"}),
+])
+def test_policy_topics(raw, resolved, keys):
+    from app.graph.policy_answer import topics
+    assert topics(raw, resolved) == keys
+
+
+async def test_partial_scope_and_crossed_threshold(client):
+    data = await query_faq.ainvoke({"keyword": "寄到内蒙古，附加费多少"})
+    assert "请提供" in data["evidence"] and data["citations"] == []
+    data = await query_faq.ainvoke({"keyword": "优惠前110元，实付90元，还能包邮吗"})
+    assert "无法确认" in data["evidence"] and data["citations"] == []
+
+
+async def test_missing_publication_never_quotes(monkeypatch):
+    monkeypatch.setattr(policies, "current", AsyncMock(side_effect=policies.PolicyUnavailable))
+    data = await query_faq.ainvoke({"keyword": "新疆的附加费多少"})
+    assert not data["sufficient"] and not data["citations"] and "12" not in data["evidence"]
