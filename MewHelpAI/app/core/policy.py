@@ -58,6 +58,12 @@ _UNITS = {
     "returns.exchange": "条款", "returns.shipping": "条款",
 }
 
+_FEE_PHRASES = {
+    "shipping.base": r"未满收取\s*(\d+)\s*元(?:基础)?运费",
+    "shipping.threshold": r"单笔(?:实付|订单)满\s*(\d+)\s*元包邮",
+    "shipping.remote": r"加收\s*(\d+)\s*元附加运费",
+}
+
 
 def _timestamp(raw: str) -> datetime:
     stamp = datetime.fromisoformat(raw)
@@ -84,6 +90,10 @@ def validate_document(document: dict, base: Path) -> None:
         if _UNITS.get(c.key) != c.unit:
             raise ValueError(f"{c.key} 规则或单位无效")
         match c.unit:
+            case "元":
+                fee = re.search(_FEE_PHRASES[c.key], c.quote)
+                valid = (type(c.value) is int and c.value > 0
+                         and fee is not None and int(fee[1]) == c.value)
             case "金额口径":
                 valid = ((c.value == "paid_amount" and "单笔实付" in c.quote)
                          or (c.value == "order_amount" and "单笔订单" in c.quote))

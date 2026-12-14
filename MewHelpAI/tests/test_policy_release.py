@@ -1,11 +1,10 @@
-import asyncio
 import json
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from shutil import copytree
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -113,6 +112,19 @@ def test_shipping_terms_must_agree_with_quote(document, key, value):
         validate_document(document, KB_DIR)
 
 
+@pytest.mark.parametrize("key,wrong_quote", [
+    ("shipping.base", "shipping.threshold"),
+    ("shipping.threshold", "shipping.remote"),
+    ("shipping.remote", "shipping.base"),
+])
+def test_reject_wrong_fee_with_same_unit(document, key, wrong_quote):
+    clause = next(c for c in document["clauses"] if c["key"] == key)
+    other = next(c for c in document["clauses"] if c["key"] == wrong_quote)
+    clause.update(value=other["value"], quote=other["quote"])
+    with pytest.raises(ValueError, match="规则值"):
+        validate_document(document, KB_DIR)
+
+
 @pytest.fixture
 async def sessions(tmp_path, monkeypatch):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'policy.sqlite'}")
@@ -172,16 +184,5 @@ async def test_snapshot_survives_source_edits(sessions, document, tmp_path, monk
 
 
 @pytest.mark.parametrize("expected", [None, 1])
-async def test_publish_race(sessions, document, expected):
-    if expected:
-        await publish(document, None)
-    drafts = [deepcopy(document) for _ in range(2)]
-    for index, draft in enumerate(drafts):
-        draft["clauses"][index]["review"] = "paused"
-    outcomes = await asyncio.gather(*(publish(d, expected) for d in drafts), return_exceptions=True)
-    version = 1 if expected is None else 2
-    assert outcomes.count(version) == 1
-    assert sum(isinstance(x, PolicyConflict) for x in outcomes) == 1
-    async with sessions() as session:
-        assert (await current(session)).clauses == drafts[outcomes.index(version)]["clauses"]
-        assert len((await session.scalars(select(PolicyRelease))).all()) == version
+async def test_publish_race(sessions, document, expected, check_policy_race):
+    await check_policy_race(sessions, document, expected)

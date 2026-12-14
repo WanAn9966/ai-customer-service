@@ -2,13 +2,15 @@
 # 后端八股网站：xiaolincoding.com
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
+import asyncio
 import pathlib
+from copy import deepcopy
 
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -123,6 +125,29 @@ async def db_session_factory(_test_engine, monkeypatch):
 async def db_clean():
     """占位:表由 _test_engine 每个测试重建,无需额外清理。保留以兼容测试签名。"""
     yield
+
+
+@pytest.fixture
+def check_policy_race():
+    from app.db.models import PolicyRelease
+    from app.db.policies import PolicyConflict, current, publish
+
+    async def check(sessions, document, expected):
+        if expected is not None:
+            assert await publish(document, None) == 1
+            assert await publish(document, 1) == 1
+        drafts = [deepcopy(document) for _ in range(2)]
+        for index, draft in enumerate(drafts):
+            draft["clauses"][index]["review"] = "paused"
+        outcomes = await asyncio.gather(*(publish(d, expected) for d in drafts), return_exceptions=True)
+        version = 1 if expected is None else 2
+        assert outcomes.count(version) == 1
+        assert sum(isinstance(x, PolicyConflict) for x in outcomes) == 1
+        async with sessions() as session:
+            assert (await current(session)).clauses == drafts[outcomes.index(version)]["clauses"]
+            assert len((await session.scalars(select(PolicyRelease))).all()) == version
+
+    return check
 
 
 @pytest.fixture()
