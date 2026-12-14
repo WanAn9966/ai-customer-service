@@ -140,7 +140,7 @@
       "valid_from": "2026-01-01T00:00:00+08:00",
       "valid_until": null,
       "review": "approved",
-      "rationale": "从签收起算，仅限无理由退货"
+      "rationale": "仅限无理由退货。演示版本按 Asia/Shanghai 签收后 168 小时计算，含截止时刻。原文未规定精确时刻，正式口径待业务确认。"
     },
     {
       "key": "returns.exclusions",
