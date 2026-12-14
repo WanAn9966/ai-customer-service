@@ -10,6 +10,8 @@ from app.db import base, policies
 _FEE = r"运费|邮费|包邮|免邮|配送费|快递费|基础费|附加费|邮资|运价|额外收费"
 _REMOTE = r"新疆|西藏|内蒙古|偏远|附加|额外收|加收"
 _RETURN_FEE = r"退[回货换]|寄回|寄返|回寄|退件|换货|往返|退寄"
+_OUTBOUND = r"发货|下单|寄出|包邮|基础|免邮|偏远"
+_CLAUSES = re.compile(rf"[，,。！？!?；;]|以及|另外|还有|[和与跟、及](?={_OUTBOUND}|{_RETURN_FEE})")
 _FOLLOWUP = r"那[项笔个些么]|这[项笔]|多少[钱元]|具体多少|收多少|怎么算|能抵|抵完|还要付|也一样|呢[？?]?$"
 # Milvus 旧行只保留标题路径。即使没有来源和版本，受管小节也不能回流为普通知识。
 _GOVERNED_SECTIONS = {
@@ -23,7 +25,7 @@ def topics(raw: str, resolved: str) -> set[str]:
     for text in {raw, resolved}:
         text = re.sub(r"\s", "", text)
         return_context = ""
-        for clause in re.split(r"[，,。！？!?；;]|以及|另外|还有|[和与、](?=发货|寄出|下单|退货|换货|退回)", text):
+        for clause in _CLAUSES.split(text):
             fee = re.search(_FEE, clause)
             if re.search(r"破损|摔坏|开箱视频", clause):
                 keys.add("returns.damage")
@@ -36,7 +38,7 @@ def topics(raw: str, resolved: str) -> set[str]:
                 keys.update(("returns.window", "returns.exclusions"))
             if re.search(_RETURN_FEE, clause):
                 return_context = "returns.exchange" if "换货" in clause else "returns.shipping"
-            elif re.search(r"发货|下单|寄出|包邮|基础|免邮|偏远", clause):
+            elif re.search(_OUTBOUND, clause):
                 return_context = ""
             if not fee:
                 continue

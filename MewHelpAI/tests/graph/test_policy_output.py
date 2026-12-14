@@ -152,7 +152,13 @@ async def test_missing_publication_never_quotes(monkeypatch):
     assert not data["sufficient"] and not data["citations"] and "12" not in data["evidence"]
 
 
-@pytest.mark.parametrize("query", ["退货运费和发货运费分别多少", "退货运费、发货邮费分别怎么算"])
+@pytest.mark.parametrize("query", [
+    "退货运费和发货运费分别多少",
+    "退货运费、发货邮费分别怎么算",
+    "退货运费和基础运费分别多少",
+    "退货运费跟基础邮费分别多少",
+    "基础运费与退货运费分别多少",
+])
 async def test_parallel_shipping_fees(client, query):
     data = await query_faq.ainvoke({"keyword": query})
     assert {c["key"] for c in data["citations"]} == {"returns.shipping"}
