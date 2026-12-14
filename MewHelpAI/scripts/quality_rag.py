@@ -9,11 +9,40 @@ from uuid import uuid4
 
 import httpx
 
-from scripts.eval_quality import ROOT, RUNS, lines, now, write
+from scripts.eval_quality import ROOT, RUNS, lines, load, now, write
+from scripts.quality_ranks import _ranks_per_group, _recall_at, _rr
+
+
+def coverage_band(ranks: list[int]) -> str:
+    if 0 in ranks:
+        return "missing"
+    return "top5" if max(ranks) <= 5 else "recoverable"
+
+
+def diagnose(rows: list[dict]) -> dict:
+    by_strategy = {}
+    seen = set()
+    for row in rows:
+        strategy, sample = row["strategy"], row["sample"]
+        key = (strategy, sample["id"])
+        if key in seen:
+            raise ValueError(f"duplicate ranking: {key}")
+        seen.add(key)
+        if sample["bucket"] != "E_multi":
+            continue
+        group = by_strategy.setdefault(strategy, {
+            "snapshot": row["snapshot"], "dataset_sha256": row["dataset_sha256"],
+            "groups": 0, "top5": {}, "recoverable": {}, "missing": {},
+        })
+        if group["snapshot"] != row["snapshot"] or group["dataset_sha256"] != row["dataset_sha256"]:
+            raise ValueError(f"inconsistent ranking metadata: {key}")
+        ranks = _ranks_per_group(row["hits"][:10], sample)
+        group["groups"] += len(ranks)
+        group[coverage_band(ranks)][sample["id"]] = ranks
+    return by_strategy
 
 
 def rescore(rows):
-    from scripts.quality_ranks import _ranks_per_group, _recall_at, _rr
     by_strategy = {}
     for row in rows:
         ranks = _ranks_per_group(row["hits"], row["sample"])
@@ -96,8 +125,15 @@ if __name__ == "__main__":
                    default=["bm25"])
     r.add_argument("--max-calls", type=int, default=0)
     sub.add_parser("rescore").add_argument("rankings", type=Path)
+    sub.add_parser("diagnose").add_argument("rankings", type=Path)
     a = p.parse_args()
     if a.cmd == "rescore":
         print(json.dumps(rescore(lines(a.rankings)), ensure_ascii=False))
+    elif a.cmd == "diagnose":
+        manifest = load(a.rankings.with_name("manifest.json"))
+        rows = lines(a.rankings)
+        for row in rows:
+            row.update(snapshot=manifest["snapshot"], dataset_sha256=manifest["dataset_sha256"])
+        print(json.dumps(diagnose(rows), ensure_ascii=False))
     else:
         raise SystemExit(asyncio.run(run(json.loads(a.config.read_text(encoding="utf-8")), a.strategies, a.max_calls)))
