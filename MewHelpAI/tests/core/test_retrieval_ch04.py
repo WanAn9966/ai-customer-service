@@ -100,6 +100,8 @@ async def test_search_routes_and_single_query(monkeypatch, mode, width, order):
 @pytest.mark.parametrize("raw,resolved", [
     ("Pro 2 怎么清洁", "Lite 2 怎么清洁"),
     ("用 12 天要换吗", "滤芯用 2 天要换吗"),
+    ("那个两升水箱的饮水机滤芯多久换", "那个三升水箱的饮水机滤芯多久换"),
+    ("两周换一次吗", "滤芯两天换一次吗"),
     ("它不能水洗吗", "滤芯能水洗吗"),
 ])
 async def test_candidate_keeps_original_and_confidence_uses_rerank(monkeypatch, raw, resolved):

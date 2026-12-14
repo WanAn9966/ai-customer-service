@@ -175,7 +175,11 @@ async def classify_intent(state) -> dict:
             "trace": {"intent": intent, "intent_confidence": conf, "route": route}}
 
 
-_QUERY_KEYS = re.compile(r"[A-Za-z]+[A-Za-z0-9_-]*|\d+(?:\.\d+)?|不|没|未|无|非|别|勿|禁|否")
+_QUERY_KEYS = re.compile(
+    r"[A-Za-z]+[A-Za-z0-9_-]*|\d+(?:\.\d+)?|不|没|未|无|非|别|勿|禁|否|"
+    r"[零〇一二两三四五六七八九十百千万亿半点]{1,16}\s*"
+    r"(?:毫升|公斤|千克|厘米|毫米|小时|分钟|工作日|个月|积分|[升克斤米瓦度秒分天日周月年元块次件单笔款个只层重档张回])"
+)
 
 
 async def retrieve_knowledge(state, *, fusion: str = "baseline") -> dict:
