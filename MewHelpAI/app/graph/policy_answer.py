@@ -23,7 +23,7 @@ def topics(raw: str, resolved: str) -> set[str]:
     for text in {raw, resolved}:
         text = re.sub(r"\s", "", text)
         return_context = ""
-        for clause in re.split(r"[，,。！？!?；;]|以及|另外|还有", text):
+        for clause in re.split(r"[，,。！？!?；;]|以及|另外|还有|[和与、](?=发货|寄出|下单|退货|换货|退回)", text):
             fee = re.search(_FEE, clause)
             if re.search(r"破损|摔坏|开箱视频", clause):
                 keys.add("returns.damage")
