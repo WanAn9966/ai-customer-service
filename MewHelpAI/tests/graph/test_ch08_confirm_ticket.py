@@ -40,17 +40,17 @@ class FakeModel:
 
 
 @pytest.fixture()
-async def wired(refund_client, monkeypatch):
+async def wired(refund_client, smoke_patch):
     async def fake_coref(q, h):
         return q
 
     async def fake_intent(q, h):
         return {"intent": "人工", "confidence": 0.95}   # ch08 新意图:明确要求建单 → business
 
-    monkeypatch.setattr(nodes.coref, "resolve", fake_coref)
-    monkeypatch.setattr(nodes.intent_mod, "classify", fake_intent)
+    smoke_patch.setattr(nodes.coref, "resolve", fake_coref)
+    smoke_patch.setattr(nodes.intent_mod, "classify", fake_intent)
     model = FakeModel()
-    monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: model)
+    smoke_patch.setattr(nodes, "get_chat_model", lambda **kw: model)
 
     cid = await repository.create_conversation("u1")
     mid = await repository.append_message(cid, "user", "帮我建个工单,猫砂盆漏电")
@@ -90,7 +90,7 @@ async def test_confirm_false_denied_and_audited(wired):
     assert "取消" in st2["answer"]
 
 
-async def test_missing_description_asks_instead_of_interrupt(wired, monkeypatch):
+async def test_missing_description_asks_instead_of_interrupt(wired, smoke_patch):
     """模型第一轮发缺 description 的 create_ticket → 校验拦下回灌(不 interrupt),
     第二轮模型收敛为追问文本。"""
     class NoDescModel(FakeModel):
@@ -102,7 +102,7 @@ async def test_missing_description_asks_instead_of_interrupt(wired, monkeypatch)
             return AIMessage(content="请问您遇到的具体问题是什么呢?")
 
     model = NoDescModel()
-    monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: model)
+    smoke_patch.setattr(nodes, "get_chat_model", lambda **kw: model)
     g = build_graph(checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "t3"}}
     st = await g.ainvoke(wired, cfg)
@@ -110,7 +110,7 @@ async def test_missing_description_asks_instead_of_interrupt(wired, monkeypatch)
     assert await results() == ([], ["校验拦下"])
 
 
-async def test_multiple_create_ticket_only_first_confirmed(wired, monkeypatch):
+async def test_multiple_create_ticket_only_first_confirmed(wired, smoke_patch):
     """一轮多个 create_ticket:只确认第一个有效请求,其余回「一次只处理一个」。"""
     class TwoTicketsModel(FakeModel):
         async def ainvoke(self, msgs, config=None):
@@ -129,7 +129,7 @@ async def test_multiple_create_ticket_only_first_confirmed(wired, monkeypatch):
     cfg = {"configurable": {"thread_id": "t4"}}
 
     model = TwoTicketsModel()
-    monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: model)
+    smoke_patch.setattr(nodes, "get_chat_model", lambda **kw: model)
     st = await g.ainvoke(wired, cfg)
     card = st["__interrupt__"][0].value
     assert card["preview"]["description"] == "猫砂盆漏电"

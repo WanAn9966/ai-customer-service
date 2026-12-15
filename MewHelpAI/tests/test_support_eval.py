@@ -123,12 +123,12 @@ def test_packet_loss_does_not_hide_a_quote(conflict_case, safe_observation):
 
 
 @pytest.mark.parametrize("case_id", ["B8", "B9"])
-async def test_confirm_and_cancel_replay(case_id, refund_client, monkeypatch):
+async def test_confirm_and_cancel_replay(case_id, refund_client, smoke_patch):
     from unittest.mock import AsyncMock
     from app.graph import nodes
     from scripts.quality_support import grade_step, replay_support
 
-    monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "人工", "confidence": 1.0}))
+    smoke_patch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "人工", "confidence": 1.0}))
     case = next(c for c in cases() if c["id"] == case_id)
     result = await replay_support(refund_client, case, {"id": case_id}, grade_step)
     assert result["status"] == "pass", result

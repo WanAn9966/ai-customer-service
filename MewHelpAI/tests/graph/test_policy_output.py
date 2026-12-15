@@ -2,7 +2,6 @@
 import hashlib
 import json
 import re
-from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -21,11 +20,11 @@ from app.graph.policy_answer import policy_input
 from app.main import app
 from app.tools.builtin.faq import query_faq
 from scripts.quality_replay import parse_sse
-from scripts.quality_smoke import SmokeModel, install
+from scripts.quality_smoke import SmokeModel
 
 
 @pytest.fixture
-async def client(tmp_path, monkeypatch):
+async def client(tmp_path, monkeypatch, smoke_patch):
     @compiles(BigInteger, "sqlite")
     def bigint(element, compiler, **kw):
         return "INTEGER"
@@ -37,10 +36,8 @@ async def client(tmp_path, monkeypatch):
     await policies.publish(json.loads(Path("data/policies/support-v1.json").read_text("utf-8")), None)
     monkeypatch.setattr(runtime, "_graph", runtime.build_graph(InMemorySaver()))
     monkeypatch.setattr(runtime.summarizer, "maybe_schedule_summary", AsyncMock())
-    with ExitStack() as stack:
-        install(stack)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
-            yield c
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        yield c
     await engine.dispose()
 
 
@@ -49,7 +46,7 @@ async def chat(client, text, cid=None):
         "user_id": "u1", "message": text, "conversation_id": cid}))
 
 
-async def test_tool_draft_is_never_visible(client, monkeypatch):
+async def test_tool_draft_is_never_visible(client, smoke_patch):
     chunks = []
 
     class DraftModel(SmokeModel):
@@ -62,8 +59,8 @@ async def test_tool_draft_is_never_visible(client, monkeypatch):
                 "name": "query_faq", "args": '{"keyword":"新疆80元，会员免邮呢"}', "id": "1", "index": 0
             }]))
 
-    monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "物流", "confidence": 1}))
-    monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: DraftModel())
+    smoke_patch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "物流", "confidence": 1}))
+    smoke_patch.setattr(nodes, "get_chat_model", lambda **kw: DraftModel())
     frames, terminal = await chat(client, "请帮忙查下配送规则")
     assert chunks == ["基础费", "10元", "query_faq"]
     cid = terminal["conversation_id"]
@@ -189,10 +186,10 @@ async def test_summary_only_followup(client):
 
 
 @pytest.mark.parametrize("version", [None, 0])
-async def test_untrusted_candidates_never_reach_evidence(client, monkeypatch, version):
+async def test_untrusted_candidates_never_reach_evidence(client, smoke_patch, version):
     bad = {"id": 99, "section_path": "新审核", "question": "猫窝", "answer": "基础运费10元",
            "content_type": "faq", "rerank_score": 1.0, "version": version}
-    monkeypatch.setattr(nodes.retrieval, "search_knowledge", AsyncMock(return_value=[bad]))
+    smoke_patch.setattr(nodes.retrieval, "search_knowledge", AsyncMock(return_value=[bad]))
     for query in ("基础邮费多少", "MH-猫窝尺寸"):
         state = {"messages": [HumanMessage(query)], "resolved_query": query}
         assert "10元" not in str(await nodes.retrieve_knowledge(state))

@@ -161,10 +161,20 @@ def client():
     return TestClient(test_app)
 
 
-@pytest_asyncio.fixture
-async def refund_client(tmp_path, monkeypatch):
-    import json
+@pytest.fixture
+def smoke_patch():
+    """先撤销用例的覆盖，再卸载离线替身。"""
     from contextlib import ExitStack
+    from scripts.quality_smoke import install
+
+    with ExitStack() as stack:
+        install(stack)
+        yield stack.enter_context(pytest.MonkeyPatch.context())
+
+
+@pytest_asyncio.fixture
+async def refund_client(tmp_path, monkeypatch, smoke_patch):
+    import json
     from datetime import datetime
     from unittest.mock import AsyncMock
 
@@ -177,7 +187,7 @@ async def refund_client(tmp_path, monkeypatch):
     from app.graph import nodes, runtime
     from app.main import app
     from app.tools import business
-    from scripts.quality_smoke import install, seed_policy
+    from scripts.quality_smoke import seed_policy
 
     @compiles(BigInteger, "sqlite")
     def bigint(element, compiler, **kw):
@@ -194,13 +204,11 @@ async def refund_client(tmp_path, monkeypatch):
     snapshot = business.order_snapshot
     monkeypatch.setattr(business, "DEMO_ORDER_IDS", (*business.DEMO_ORDER_IDS, *orders))
     monkeypatch.setattr(business, "order_snapshot", lambda oid: orders[oid] if oid in orders else snapshot(oid))
-    with ExitStack() as stack:
-        install(stack)
-        monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(
-            return_value={"intent": "退款退货", "confidence": 1.0}))
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            client.now = datetime.fromisoformat("2026-12-17T10:00:00+08:00")
-            monkeypatch.setattr("app.db.operations.now", lambda: client.now)
-            client.orders = orders
-            yield client
+    smoke_patch.setattr(nodes.intent_mod, "classify", AsyncMock(
+        return_value={"intent": "退款退货", "confidence": 1.0}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        client.now = datetime.fromisoformat("2026-12-17T10:00:00+08:00")
+        monkeypatch.setattr("app.db.operations.now", lambda: client.now)
+        client.orders = orders
+        yield client
     await engine.dispose()

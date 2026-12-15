@@ -26,8 +26,8 @@ async def form(refund_client):
     return dict(conversation_id=cid, user_id="u", operation_id=op, description="东西坏了", ticket_type="投诉")
 
 
-async def test_complaint_card(refund_client, monkeypatch):
-    monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "投诉", "confidence": 1.0}))
+async def test_complaint_card(refund_client, smoke_patch):
+    smoke_patch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "投诉", "confidence": 1.0}))
     events, terminal = parse_sse(await refund_client.post("/api/chat", json={"user_id": "u", "message": "我要投诉"}))
     actions = next(e["items"] for e in events if e.get("event") == "actions")
     card = next(a for a in actions if a["type"] == "create_ticket")
@@ -63,8 +63,8 @@ async def test_wrong_endpoint(refund_client, form):
 
 
 @pytest.fixture
-async def confirmation(refund_client, monkeypatch):
-    monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "人工", "confidence": 1.0}))
+async def confirmation(refund_client, smoke_patch):
+    smoke_patch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "人工", "confidence": 1.0}))
     _, card = parse_sse(await refund_client.post("/api/chat", json={"user_id": "u", "message": "建售后工单，猫架坍塌"}))
     assert card["kind"] == "confirm_ticket"
     return dict(user_id="u", conversation_id=card["conversation_id"], operation_id=card["operation_id"])
@@ -117,10 +117,10 @@ async def test_unrelated_confirmation_does_not_advance(refund_client, confirmati
     assert (await operations.lookup("u", cid, confirmation["operation_id"])).status == "SUCCEEDED"
 
 
-async def test_agent_confirmation_via_eval_client(refund_client, monkeypatch):
+async def test_agent_confirmation_via_eval_client(refund_client, smoke_patch):
     from scripts.eval_ch08 import agent, resume
 
-    monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "人工", "confidence": 1.0}))
+    smoke_patch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "人工", "confidence": 1.0}))
     response = await agent(refund_client, "请建售后工单，猫架坍塌")
     card = response["interrupt"]
     assert card["type"] == "confirm_ticket"
