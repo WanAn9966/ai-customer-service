@@ -45,15 +45,35 @@ def message(decision, snapshot, at, scope):
     return text
 
 
+def _statements(text):
+    for clause in re.split(r"[，,。；;！!]", text):
+        if not re.search(r"如果|假如|假设|要是|是否|是不是|有没有|能不能|[？?吗]", clause):
+            yield clause
+
+
+def wants_refund(text):
+    """只按用户原话识别申请，订单号和改写结果不能替用户表达意愿。"""
+    if re.search(r"到账|运费|邮费|政策|规则|时效|多久|几天|多少天|需要什么|如何|怎么|怎样|能否|可以吗|能申请|可以申请", text):
+        return False
+    return any(re.search(r"(?:(?:要|想|申请|办理|提交|帮我|请)(?:办理|申请|按)?(?:七天|7天)?(?:无理由)?退"
+                         r"|(?:七天|7天)无理由退货$|^退[货款]$)", clause)
+               for clause in _statements(text)
+               if not re.search(r"不想(?!要了)|不要|不申请|不办理|取消申请|别帮|不用|无需", clause))
+
+
 def _reason(text):
-    if re.search(r"运输破损|运输途中破损|快递破损|运输损坏", text):
+    reasons = set()
+    for clause in _statements(text):
+        if re.search(r"可能|疑似|不确定|没|不是|不存在|并非|未|非质量|无(?!理由)", clause):
+            continue
+        if re.search(r"运输破损|运输途中破损|快递破损|运输损坏", clause):
+            reasons.add("运输破损")
+        reasons.update(r for r in ("发错货", "质量问题", "不想要了", "其他") if r in clause)
+        if "无理由" in clause:
+            reasons.add("七天无理由")
+    if reasons == {"运输破损"} or reasons == {"运输破损", "质量问题"}:
         return "质量问题", {"damaged": True}
-    for reason in ("发错货", "质量问题", "不想要了", "其他"):
-        if reason in text and not re.search(rf"(?:没有|不是|非|无){reason}", text):
-            return reason, {}
-    if "无理由" in text:
-        return "七天无理由", {}
-    return None, {}
+    return (reasons.pop() if len(reasons) == 1 else None), {}
 
 
 async def refund_decision(state: dict) -> dict:

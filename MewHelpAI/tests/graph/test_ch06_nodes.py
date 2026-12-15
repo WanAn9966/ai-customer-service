@@ -17,8 +17,8 @@ async def test_classify_intent_writes_confidence_and_route(monkeypatch):
                                        "resolved_query": "蓝牙耳机还能申请退货吗"})
     assert out["intent"] == "退款退货"
     assert out["intent_confidence"] == 0.83
-    assert out["route"] == "refund_flow"                 # 退款退货 → refund_flow
-    assert out["trace"]["route"] == "refund_flow"
+    assert out["route"] == "knowledge"  # 仅询问条件，改写中的“申请”不能替用户发起操作
+    assert out["trace"]["route"] == "knowledge"
     assert out["trace"]["intent_confidence"] == 0.83     # 不覆盖 confidence_check 的 confidence 键
 
 

@@ -87,6 +87,20 @@ async def test_other_requires_detail_and_manual_consent(refund_client, draft):
     assert not await tickets()
 
 
+async def test_recover_lost_other_detail_before_edit(refund_client, draft):
+    draft.update(reason="其他", declared={})
+    first = await preview(refund_client, draft)
+    sent = dict(draft, revision=first["revision"], declared={"detail": "包装"})
+    lost = await preview(refund_client, sent)
+    edited = dict(sent, declared={"detail": "包装有问题"})
+    assert (await refund_client.post(PREVIEW, json=edited)).status_code == 409
+    recovered = await preview(refund_client, sent)
+    assert recovered == lost
+    result = await preview(refund_client, dict(edited, revision=recovered["revision"]))
+    assert result["revision"] == 3 and result["missing"] == ["manual_requested"]
+    assert not await tickets()
+
+
 async def test_revisions_preserve_rejection_and_block_stale_edits(refund_client, draft):
     initial = await preview(refund_client, draft)
     assert initial["revision"] == 1 and await preview(refund_client, draft) == initial

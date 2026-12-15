@@ -22,6 +22,12 @@ async def chat(client, text, cid=None):
     ("能否维修", "returns.warranty"),
     ("订单1001退款多久到账", "returns.review"),
     ("怎么申请退款", "returns.review"),
+    ("订单1001如果有质量问题，退款需要几天", "returns.review"),
+    ("订单1001如果申请退款，多久能退", "returns.review"),
+    ("订单1001申请退款需要什么材料", "returns.review"),
+    ("订单1001有质量问题，能申请退款吗", "returns.review"),
+    ("订单1001质量问题退款时效", "returns.review"),
+    ("订单1001暂时不想申请退款", "returns.review"),
 ])
 async def test_advice_without_refund(refund_client, text, key):
     state = await chat(refund_client, text)
@@ -37,6 +43,13 @@ async def test_advice_without_refund(refund_client, text, key):
     ("订单1001运输破损，申请退款", "refund_form", "TRANSPORT_DAMAGE"),
     ("订单2002我要退货", None, "UNPAID"),
     ("订单1001七天无理由退货", None, "NOT_SHIPPED"),
+    ("订单1001没有运输破损，我想七天无理由退货", None, "NOT_SHIPPED"),
+    ("订单1001如果运输破损，我要退款", "request_info", "MISSING_REASON"),
+    ("订单1001不确定是不是质量问题，我要退款", "request_info", "MISSING_REASON"),
+    ("订单1001不是快递破损，我要退款", "request_info", "MISSING_REASON"),
+    ("订单1001疑似发错货，申请退款", "request_info", "MISSING_REASON"),
+    ("订单1001未见运输破损，申请退款", "request_info", "MISSING_REASON"),
+    ("订单1001不存在质量问题，申请退款", "request_info", "MISSING_REASON"),
 ])
 async def test_decisions(refund_client, text, action, code):
     state = await chat(refund_client, text)

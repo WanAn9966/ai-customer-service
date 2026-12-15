@@ -968,6 +968,8 @@
       intact: "商品是否完好", resalable: "是否不影响二次销售", opened: "是否已拆封",
       damaged: "是否运输破损", detail: "请说明具体原因", manual_requested: "是否申请人工核验"
     };
+    // 响应丢失时保留本次发送的原文，重新打开同一草稿也能先取回修订号。
+    const pendingPreviews = new WeakMap();
     let refund = null;
 
     function addRefundField(key, value) {
@@ -1043,12 +1045,16 @@
         refundSubmit.textContent = "提交中…";
         for (const el of refundMask.querySelectorAll("select,textarea")) el.disabled = true;
       }
+      const body = confirmation ? JSON.stringify(confirmation) :
+        pendingPreviews.get(draft) ?? JSON.stringify(draft);
+      if (!confirmation) pendingPreviews.set(draft, body);
       try {
         const resp = await fetch(confirmation ? "/api/actions/create-refund" : "/api/actions/refund-preview", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(confirmation || draft),
+          body,
         });
         const data = await resp.json();
+        if (!confirmation && resp.status < 500) pendingPreviews.delete(draft);
         if (!resp.ok) {
           if (resp.status === 409) refund.confirmation = null;
           throw new Error(typeof data.detail === "string" ? data.detail : "请核对申请信息");
@@ -1063,6 +1069,7 @@
           }
           return;
         }
+        if (body !== JSON.stringify(draft)) refund.changed = true;
         draft.revision = data.revision;
         if (refund.changed) return;
         refundResult.textContent = data.message;

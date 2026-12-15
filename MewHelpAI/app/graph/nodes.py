@@ -23,6 +23,7 @@ from app.core.prompts import (
 )
 from app.db import repository
 from app.graph.policy_answer import ordinary_hits, policy_input
+from app.graph.refund import wants_refund
 from app.graph.routing import INTENT_TO_ROUTE
 from app.tools import business, engine, registry
 
@@ -172,14 +173,17 @@ async def classify_intent(state) -> dict:
     inputs = {} if intent in ("投诉", "人工") else policy_input(raw, query, history)
     order_id = _extract_order_id(raw) or _extract_order_id(query)
     service = re.search(r"(?<!退)换货|换新|保修|维修|质保", raw)
-    consultation = re.search(r"到账|运费|邮费|政策|规则|(?:如何|怎么|怎样)申请退", raw)
-    action = re.search(r"我要退|我想退|申请退|办理退|提交退|帮我退|这单|这个能退", raw)
     if service and intent not in ("投诉", "人工"):
         key = "returns.exchange" if service[0] in ("换货", "换新") else "returns.warranty"
         inputs["policy_keys"] = sorted({key, *inputs.get("policy_keys", [])})
         inputs.setdefault("policy_facts", {})
         route = "after_sales" if order_id else "knowledge"
-    elif inputs and (consultation or route != "refund_flow" or not (action or order_id)):
+    elif route == "refund_flow" and not wants_refund(raw):
+        # 带本人订单的咨询仍可查单并检索，最终只回答政策，不签发申请草稿。
+        if not inputs:
+            inputs = {"policy_keys": ["returns.review"], "policy_facts": {}}
+        route = "after_sales" if order_id and business.owns_order(state.get("user_id"), order_id) else "knowledge"
+    elif inputs and route != "refund_flow":
         route = "knowledge"
     tag_intent(intent, conf)   # ch09:意图进当前 trace 的 metadata+tag,Cost Control 按意图分堆
     return {**inputs, "intent": intent, "intent_confidence": conf, "route": route,
@@ -375,7 +379,7 @@ async def agent_tools(state) -> dict:
         raw = _user_text(state)
         current = state.get("order_id") or _extract_order_id(raw)
         valid = (current == refund["args"].get("order_id") and business.owns_order(uid, current)
-                 and re.search(r"退款|退货|能退|要退|想退", raw) and not re.search(r"换货|保修|维修|换新", raw))
+                 and wants_refund(raw) and not re.search(r"换货|保修|维修|换新", raw))
         messages = [ToolMessage(
             content="转入退款资格核验。" if valid and tc is refund else "未执行，需先核实退款申请和订单。",
             tool_call_id=tc["id"], name=tc["name"], status="success" if valid and tc is refund else "error")
