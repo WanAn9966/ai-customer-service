@@ -177,7 +177,7 @@ async def current_card(uid, cid):
 def _current_card(snap, uid, cid):
     if len(snap.interrupts) == 1:
         card = _card(snap.interrupts[0])
-    elif not snap.interrupts and not snap.next and snap.values.get("operation_id"):
+    elif not snap.interrupts and snap.next in ((), ("retry_ticket",)) and snap.values.get("operation_id"):
         card = retry_card(snap.values)
         if not card:
             return None
@@ -390,15 +390,22 @@ async def check_confirmation(uid: str, cid: int, operation_id: str):
     card = _current_card(snap, uid, cid)
     if not card or card["type"] != "confirm_ticket" or card["operation_id"] != operation_id:
         raise operations.OperationConflict
-    if not snap.next or any(task.error for task in snap.tasks):
+    if not snap.interrupts or not snap.next or any(task.error for task in snap.tasks):
         # 失败任务可能缓存了上次的 resume 值，必须先换一个任务再接收新的决定。
         if not retry_card(snap.values):
             raise operations.OperationConflict
-        await get_graph().aupdate_state(snap.config, {"route": "retry_ticket", "answer": ""}, as_node="agent_tools")
-        await get_graph().ainvoke(None, {"configurable": {"thread_id": str(cid)}})
-        card = await current_card(uid, cid)
+        try:
+            graph = get_graph()
+            await graph.aupdate_state(snap.config, {"route": "retry_ticket", "answer": ""}, as_node="agent_tools")
+            await graph.ainvoke(None, {"configurable": {"thread_id": str(cid)}})
+        except Exception as exc:
+            raise CheckpointError from exc
+        restored = await _snapshot(cid)
+        if not restored.interrupts:
+            raise CheckpointError
+        card = _current_card(restored, uid, cid)
         if card and card.get("operation_id") == operation_id and card.get("retry"):
-            # 图已结束时先把原卡交还用户，不能用本次请求绕过中断。
+            # 原中断未持久化时先把卡交还用户，不能用本次请求绕过中断。
             return None if snap.interrupts else card
         raise operations.OperationConflict
 

@@ -170,18 +170,42 @@ async def test_unknown_result_blocks_chat_then_receipt_recovers(disk, body, monk
     await replay(disk, body, await check_result(body, ["成功"]))
 
 
-async def test_pending_after_graph_ended_only_restores_card(disk, body):
+@pytest.mark.parametrize("fault", ["ended", "registry", "aupdate_state", "ainvoke"])
+async def test_pending_after_interrupted_recovery_only_restores_card(disk, body, smoke_patch, monkeypatch, fault):
     cid = body["conversation_id"]
-    await runtime.get_graph().aupdate_state({"configurable": {"thread_id": str(cid)}}, {"answer": ""}, as_node="log")
-    assert not (await runtime._snapshot(cid)).next
+    audits = []
+    if fault == "registry":
+        with smoke_patch.context() as patch:
+            async def rollback(*args):
+                patch.setattr(nodes.registry, "get_all_specs", AsyncMock(side_effect=ConnectionError()))
+                raise TimeoutError
+
+            patch.setattr(repository, "insert_ticket", rollback)
+            assert "event: error" in (await disk.post(RESUME, json=body)).text
+        audits = ["超时"]
+        snap = await runtime._snapshot(cid)
+        assert snap.next == ("retry_ticket",) and not snap.interrupts
+    else:
+        graph = runtime.get_graph()
+        await graph.aupdate_state({"configurable": {"thread_id": str(cid)}}, {"answer": ""}, as_node="log")
+        assert not (await runtime._snapshot(cid)).next
+        if fault != "ended":
+            with monkeypatch.context() as patch:
+                patch.setattr(graph, fault, AsyncMock(side_effect=sqlite3.OperationalError()))
+                response = await disk.post(RESUME, json=body)
+                assert response.status_code == 503 and "原申请" in response.text
+    await check_result(body, audits, "PENDING")
+    await restart()
     item, = (await disk.get(f"/api/conversations/{cid}/messages?user_id=u")).json()["items"]
     action, = item["actions"]
     assert action["operation_id"] == body["operation_id"] and action["preview"]["description"] == "猫架坍塌"
     _, card = parse_sse(await disk.post(RESUME, json=body))
     assert card["operation_id"] == body["operation_id"] and card["retry"]
-    await check_result(body, [], "PENDING")
+    snap = await runtime._snapshot(cid)
+    assert snap.next == ("retry_ticket",) and snap.interrupts[0].value["operation_id"] == body["operation_id"]
+    await check_result(body, audits, "PENDING")
     await replay(disk, dict(body, confirmed=False), "取消")
-    await check_result(body, ["权限拒绝"], "CANCELLED")
+    await check_result(body, audits + ["权限拒绝"], "CANCELLED")
 
 
 async def test_unknown_then_rollback_cannot_reuse_stale_confirm(disk, body, monkeypatch):
