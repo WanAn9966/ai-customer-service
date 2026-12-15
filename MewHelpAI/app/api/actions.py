@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.db import operations, repository
+from app.db import operations
 from app.graph.refund import message
 from app.graph import runtime
 from app.schemas.actions import (
@@ -33,31 +33,28 @@ def _sse(payload: dict) -> str:
 
 @router.post("/api/actions/create-ticket", response_model=CreateTicketResponse)
 async def create_ticket_action(req: CreateTicketRequest) -> CreateTicketResponse:
-    """建工单按钮:用户点了才写 tickets 表(复用 ch02 工单能力)。转人工是另一件事,纯前端。"""
-    try:
-        ticket_no = await repository.create_ticket(
-            req.conversation_id, req.description, req.ticket_type)
-    except SQLAlchemyError:
-        logger.exception("建工单失败 conv=%s", req.conversation_id)
-        raise HTTPException(status_code=503, detail="工单系统暂时不可用,请稍后重试")
-    return CreateTicketResponse(ticket_no=ticket_no)
+    receipt = await _action_result(operations.finish(
+        req.user_id, req.conversation_id, req.operation_id, "ticket_form",
+        {"description": req.description, "ticket_type": req.ticket_type}, True))
+    return CreateTicketResponse(ticket_no=receipt.ticket_no, status=receipt.message,
+                                operation_id=receipt.operation_id, replayed=receipt.replayed)
 
 
-async def _refund_result(action):
+async def _action_result(action):
     try:
         return await action
     except operations.OperationNotFound:
         raise HTTPException(404, "未找到对应的申请")
     except operations.OperationConflict:
-        raise HTTPException(409, "申请已变更或失效，请重新预检")
+        raise HTTPException(409, "申请已变更或失效，请核对原申请")
     except SQLAlchemyError:
-        logger.exception("退款服务不可用")
+        logger.exception("申请服务不可用")
         raise HTTPException(503, "暂时无法核实申请状态，请沿用原申请重试")
 
 
 @router.post("/api/actions/refund-preview", response_model=RefundPreviewResponse)
 async def preview_refund(req: RefundPreviewRequest) -> RefundPreviewResponse:
-    decision, snapshot, at, scope, revision, operation_id = await _refund_result(operations.preview(req))
+    decision, snapshot, at, scope, revision, operation_id = await _action_result(operations.preview(req))
     return RefundPreviewResponse(**vars(decision), message=message(decision, snapshot, at, scope),
                                  revision=revision, operation_id=operation_id)
 
@@ -65,22 +62,37 @@ async def preview_refund(req: RefundPreviewRequest) -> RefundPreviewResponse:
 @router.post("/api/actions/create-refund", response_model=CreateRefundResponse)
 async def submit_refund_request(req: CreateRefundRequest) -> CreateRefundResponse:
     payload = req.model_dump(exclude={"user_id", "conversation_id", "operation_id", "confirmed"})
-    receipt = await _refund_result(operations.finish(
+    receipt = await _action_result(operations.finish(
         req.user_id, req.conversation_id, req.operation_id, "refund", payload, req.confirmed))
-    return CreateRefundResponse(ticket_no=receipt.ticket_no, status=receipt.message)
+    return CreateRefundResponse(ticket_no=receipt.ticket_no, status=receipt.message,
+                                operation_id=receipt.operation_id, replayed=receipt.replayed)
 
 
 @router.post("/api/actions/resume")
 async def resume_action(req: ResumeRequest):
-    """中断续跑(SSE,事件与 /api/chat 同构):订单选择器点选回 order_id;
-    工单预览卡回 confirmed(ch08,resume 值为 {"confirmed": bool},agent_tools 按此放行/拒绝)。"""
-    if req.order_id is None and req.confirmed is None:
-        raise HTTPException(status_code=400, detail="order_id 与 confirmed 至少传一个")
-    resume_value = req.order_id if req.order_id is not None else {"confirmed": bool(req.confirmed)}
+    receipt = None
+    resume_value = req.order_id
+    if req.confirmed is not None:
+        receipt = await _action_result(operations.lookup(
+            req.user_id, req.conversation_id, req.operation_id, "confirm_ticket", require_active=True))
+        if receipt:
+            if (receipt.status == "SUCCEEDED") != req.confirmed:
+                raise HTTPException(409, "该申请已处理，不能更改决定")
+        else:
+            await _action_result(runtime.check_confirmation(req.conversation_id, req.operation_id))
+            resume_value = {"confirmed": req.confirmed, "operation_id": req.operation_id}
+
+    async def events():
+        if receipt:
+            yield {"type": "delta", "text": receipt.text}
+            yield {"type": "done", "conversation_id": req.conversation_id}
+        else:
+            async for event in runtime.stream_resume(req.conversation_id, resume_value):
+                yield event
 
     async def event_stream() -> AsyncIterator[str]:
         try:
-            async for ev in runtime.stream_resume(req.conversation_id, resume_value):
+            async for ev in events():
                 if ev["type"] == "tool":
                     yield _sse({"event": "tool", "name": ev["name"]})
                 elif ev["type"] == "delta":

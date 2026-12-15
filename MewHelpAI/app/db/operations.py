@@ -31,6 +31,10 @@ class Receipt:
     replayed: bool
     message: str
 
+    @property
+    def text(self):
+        return f"{self.message}，工单号 {self.ticket_no}" if self.ticket_no else self.message
+
 
 def now():
     return datetime.now(timezone.utc)
@@ -200,8 +204,11 @@ def _receipt(op, replayed):
     return Receipt(op.operation_id, status, data["ticket_no"], replayed, data["status"])
 
 
-async def lookup(uid: str, cid: int, op_id: str, kind: str | None = None) -> Receipt | None:
+async def lookup(uid: str, cid: int, op_id: str, kind: str | None = None, *,
+                 require_active: bool = False) -> Receipt | None:
     op = await _read(uid, cid, op_id, kind)
+    if require_active and op.status in ("DRAFT", "PENDING") and op.expires_at <= _utc(now()):
+        raise OperationConflict
     return None if op.status in ("DRAFT", "PENDING") else _receipt(op, True)
 
 

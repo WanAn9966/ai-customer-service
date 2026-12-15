@@ -18,8 +18,11 @@ async def test_script_reply_fixed_no_actions():
 
 
 @pytest.mark.asyncio
-async def test_complaint_reply_offers_two_actions():
-    out = await nodes.complaint_reply({"messages": [HumanMessage("我要投诉你们")], "conversation_id": 7})
+async def test_complaint_reply_offers_two_actions(refund_client):
+    cid = await nodes.repository.create_conversation("u")
+    mid = await nodes.repository.append_message(cid, "user", "我要投诉你们")
+    out = await nodes.complaint_reply({"messages": [HumanMessage("我要投诉你们")], "conversation_id": cid,
+                                       "user_id": "u", "source_message_id": mid})
     assert out["answer"] == nodes.COMPLAINT_REPLY
     types = [a["type"] for a in out["suggested_actions"]]
     assert types == ["transfer_human", "create_ticket"]

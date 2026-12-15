@@ -10,10 +10,13 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from sqlalchemy import select
+
+from app.db import base, operations, repository
+from app.db.models import Ticket, ToolAuditLog
 from app.graph import nodes
 from app.graph.build import build_graph
 from app.graph.runtime import _graph_input
-from app.tools import engine, registry
 
 
 class FakeModel:
@@ -37,7 +40,7 @@ class FakeModel:
 
 
 @pytest.fixture()
-def wired(monkeypatch):
+async def wired(refund_client, monkeypatch):
     async def fake_coref(q, h):
         return q
 
@@ -49,56 +52,42 @@ def wired(monkeypatch):
     model = FakeModel()
     monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: model)
 
-    async def only_builtin():
-        return registry.builtin_specs()
+    cid = await repository.create_conversation("u1")
+    mid = await repository.append_message(cid, "user", "帮我建个工单,猫砂盆漏电")
+    return _graph_input("u1", "帮我建个工单,猫砂盆漏电", cid, mid, "", 0)
 
-    monkeypatch.setattr(nodes.registry, "get_all_specs", only_builtin)
 
-    created, audits = [], []
-
-    async def fake_create(cid, desc, ttype):
-        created.append((cid, desc, ttype))
-        return "T20260717001"
-
-    async def fake_audit(**kw):
-        audits.append(kw)
-
-    # builtin.tickets.create_ticket 工具体内引用的是 app.db.repository.create_ticket
-    monkeypatch.setattr("app.db.repository.create_ticket", fake_create)
-    monkeypatch.setattr(engine.repository, "insert_tool_audit", fake_audit)
-
-    async def no_msg(*a, **kw):
-        return 1
-
-    monkeypatch.setattr(nodes.repository, "append_message", no_msg)
-    return created, audits
+async def results():
+    async with base.async_session() as session:
+        return ((await session.scalars(select(Ticket))).all(),
+                (await session.scalars(select(ToolAuditLog.status))).all())
 
 
 async def test_confirm_true_creates_ticket(wired):
-    created, audits = wired
     g = build_graph(checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "t1"}}
-    st = await g.ainvoke(_graph_input("u1", "帮我建个工单,猫砂盆漏电", 1, 1, "", 0), cfg)
+    st = await g.ainvoke(wired, cfg)
     intr = st["__interrupt__"][0].value
     assert intr["type"] == "confirm_ticket"
     assert intr["preview"] == {"ticket_type": "售后", "description": "猫砂盆漏电"}
-    assert created == []                                        # interrupt 时未执行
+    assert intr["operation_id"] == (await g.aget_state(cfg)).values["operation_id"]
+    assert await results() == ([], [])
 
-    st2 = await g.ainvoke(Command(resume={"confirmed": True}), cfg)
-    assert created == [(1, "猫砂盆漏电", "售后")]
-    assert any(a["status"] == "成功" and a["tool_name"] == "create_ticket" for a in audits)
-    assert "T20260717001" in str(st2["messages"])               # 工单号回灌到 ToolMessage
+    st2 = await g.ainvoke(Command(resume={"confirmed": True, "operation_id": intr["operation_id"]}), cfg)
+    (ticket,), audits = await results()
+    assert (ticket.description, ticket.ticket_type) == ("猫砂盆漏电", "售后")
+    assert audits == ["成功"]
+    assert ticket.ticket_no in str(st2["messages"]) and ticket.ticket_no in st2["answer"]
 
 
 async def test_confirm_false_denied_and_audited(wired):
-    created, audits = wired
     g = build_graph(checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "t2"}}
-    await g.ainvoke(_graph_input("u1", "帮我建个工单,猫砂盆漏电", 1, 1, "", 0), cfg)
-    st2 = await g.ainvoke(Command(resume={"confirmed": False}), cfg)
-    assert created == []                                        # 没建
-    assert any(a["status"] == "权限拒绝" and a["tool_name"] == "create_ticket" for a in audits)
-    assert "取消" in str(st2["messages"])                       # 取消语境回灌模型
+    st = await g.ainvoke(wired, cfg)
+    op = st["__interrupt__"][0].value["operation_id"]
+    st2 = await g.ainvoke(Command(resume={"confirmed": False, "operation_id": op}), cfg)
+    assert await results() == ([], ["权限拒绝"])
+    assert "取消" in st2["answer"]
 
 
 async def test_missing_description_asks_instead_of_interrupt(wired, monkeypatch):
@@ -112,52 +101,49 @@ async def test_missing_description_asks_instead_of_interrupt(wired, monkeypatch)
                     "name": "create_ticket", "id": "tc-1", "args": {"ticket_type": "咨询"}}])
             return AIMessage(content="请问您遇到的具体问题是什么呢?")
 
-    monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: NoDescModel())
-    created, audits = wired
+    model = NoDescModel()
+    monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: model)
     g = build_graph(checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "t3"}}
-    st = await g.ainvoke(_graph_input("u1", "帮我建个工单", 1, 1, "", 0), cfg)
+    st = await g.ainvoke(wired, cfg)
     assert "__interrupt__" not in st                            # 没弹卡
-    assert created == [] and any(a["status"] == "校验拦下" for a in audits)
+    assert await results() == ([], ["校验拦下"])
 
 
-async def test_multiple_create_ticket_only_first_confirmed(wired):
-    """一轮多个 create_ticket:只理第一个,其余回「一次只处理一个」。"""
+async def test_multiple_create_ticket_only_first_confirmed(wired, monkeypatch):
+    """一轮多个 create_ticket:只确认第一个有效请求,其余回「一次只处理一个」。"""
     class TwoTicketsModel(FakeModel):
         async def ainvoke(self, msgs, config=None):
             self.calls += 1
             if self.calls == 1:
                 return AIMessage(content="", tool_calls=[
+                    {"name": "create_ticket", "id": "tc-0",
+                     "args": {"description": "   ", "ticket_type": "咨询"}},
                     {"name": "create_ticket", "id": "tc-1",
                      "args": {"description": "猫砂盆漏电", "ticket_type": "售后"}},
                     {"name": "create_ticket", "id": "tc-2",
                      "args": {"description": "重复请求", "ticket_type": "咨询"}}])
             return AIMessage(content="好的")
 
-    created, audits = wired
     g = build_graph(checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "t4"}}
 
-    import app.graph.nodes as nodes_mod
-    import pytest as _pytest
-    model = TwoTicketsModel()   # 单例:计数器跨调用累加,第二轮收敛为文本
-    with _pytest.MonkeyPatch.context() as mp:
-        mp.setattr(nodes_mod, "get_chat_model", lambda **kw: model)
-        st = await g.ainvoke(_graph_input("u1", "建两个工单", 1, 1, "", 0), cfg)
-        assert st["__interrupt__"][0].value["preview"]["description"] == "猫砂盆漏电"
-        st2 = await g.ainvoke(Command(resume={"confirmed": True}), cfg)
-    assert created == [(1, "猫砂盆漏电", "售后")]               # 只建第一个
+    model = TwoTicketsModel()
+    monkeypatch.setattr(nodes, "get_chat_model", lambda **kw: model)
+    st = await g.ainvoke(wired, cfg)
+    card = st["__interrupt__"][0].value
+    assert card["preview"]["description"] == "猫砂盆漏电"
+    st2 = await g.ainvoke(Command(resume={"confirmed": True, "operation_id": card["operation_id"]}), cfg)
+    (ticket,), audits = await results()
+    assert ticket.description == "猫砂盆漏电" and audits == ["成功"]
     assert "一次只处理一个" in str(st2["messages"])
 
 
-async def test_resume_value_mismatch_treated_as_cancel(wired):
-    """resume 值形状守卫:confirm_ticket 挂起时误传 order_id 字符串(两种中断共用一个端点),
-    按未确认处理——不建单、不炸节点。"""
-    created, audits = wired
+@pytest.mark.parametrize("value", ["1001", {"confirmed": False}, {"confirmed": True, "operation_id": "other"}])
+async def test_resume_value_mismatch_does_not_cancel(wired, value):
     g = build_graph(checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "t5"}}
-    await g.ainvoke(_graph_input("u1", "帮我建个工单,猫砂盆漏电", 1, 1, "", 0), cfg)
-    st2 = await g.ainvoke(Command(resume="1001"), cfg)          # 错配:字符串而非 {"confirmed": bool}
-    assert created == []                                        # 没建
-    assert any(a["status"] == "权限拒绝" for a in audits)
-    assert "__interrupt__" not in st2                           # 正常收敛,没炸
+    await g.ainvoke(wired, cfg)
+    with pytest.raises(operations.OperationConflict):
+        await g.ainvoke(Command(resume=value), cfg)
+    assert await results() == ([], [])

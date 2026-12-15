@@ -21,7 +21,7 @@ from app.core.prompts import (
     AGENT_SYSTEM, COMPLAINT_REPLY_TEXT, FALLBACK_REPLY_TEXT,
     SCRIPT_REPLY_CHITCHAT, SCRIPT_REPLY_OTHER,
 )
-from app.db import repository
+from app.db import operations, repository
 from app.graph.policy_answer import ordinary_hits, policy_input
 from app.graph.refund import wants_refund
 from app.graph.routing import INTENT_TO_ROUTE
@@ -115,12 +115,15 @@ async def script_reply(state) -> dict:
 
 async def complaint_reply(state) -> dict:
     """投诉:安抚话术 + 转人工/建工单两个可选项(后端不执行,交前端自选)。"""
+    uid, cid, source = state["user_id"], state["conversation_id"], state["source_message_id"]
+    op = await operations.issue(uid, cid, source, "ticket_form", {})
     actions = [
         {"type": "transfer_human"},
-        {"type": "create_ticket",
+        {"type": "create_ticket", "user_id": uid, "conversation_id": cid,
+         "source_message_id": source, "operation_id": op,
          "draft": {"description": _user_text(state), "ticket_type": "投诉"}},
     ]
-    return {"answer": COMPLAINT_REPLY, "suggested_actions": actions,
+    return {"answer": COMPLAINT_REPLY, "suggested_actions": actions, "operation_id": op,
             "trace": {"route": "complaint"}}
 
 
@@ -366,11 +369,31 @@ async def main_agent(state, config=None) -> dict:
     return {**usage_update, "messages": [ai]}
 
 
+def _ticket_call(calls):
+    spec = registry.get_builtin_spec("create_ticket")
+    return next((tc for tc in calls if tc["name"] == "create_ticket"
+                 and spec is not None and engine.validate_args(spec, tc["args"]) is None), None)
+
+
+def _preview(tc):
+    return {"ticket_type": tc["args"]["ticket_type"], "description": tc["args"]["description"].strip()}
+
+
+async def prepare_ticket(state) -> dict:
+    """先持久化首个有效预览。下一节点中断重跑时不再发号。"""
+    calls = state["messages"][-1].tool_calls
+    if any(tc["name"] == "submit_refund" for tc in calls):
+        return {}
+    tc = _ticket_call(calls)
+    if tc is None:
+        return {}
+    op = await operations.issue(state["user_id"], state["conversation_id"], state["source_message_id"],
+                                "confirm_ticket", dict(_preview(tc), tool_call_id=tc["id"]))
+    return {"operation_id": op}
+
+
 async def agent_tools(state) -> dict:
-    """ReAct 行动步(ch08):一切工具经统一执行引擎。create_ticket(唯一写操作)走确认流——
-    参数齐则节点顶部 interrupt 推工单预览(interrupt 前只做纯计算,resume 重跑安全,照 fetch_order
-    范式);参数缺则交引擎按「校验拦下」回灌,模型自然向用户追问,不弹卡。
-    退款工具仅能提议核验当前订单。"""
+    """确认卡与原申请一致才执行。无有效预览的建单请求由引擎拦下。"""
     last = state["messages"][-1]
     cid = state.get("conversation_id", 0)
     uid = state.get("user_id", "")
@@ -391,29 +414,30 @@ async def agent_tools(state) -> dict:
 
     specs = {s.name: s for s in await registry.get_all_specs()}   # ch08:执行侧同样现拉
 
-    # 建工单确认:先纯校验(无副作用),参数齐才 interrupt;resume 回 {"confirmed": bool}
-    ticket_calls = [tc for tc in last.tool_calls if tc["name"] == "create_ticket"]
-    tspec = specs.get("create_ticket")
-    decision = None
-    if ticket_calls and tspec is not None \
-            and engine.validate_args(tspec, dict(ticket_calls[0].get("args") or {})) is None:
-        first_args = ticket_calls[0]["args"]
-        decision = interrupt({"type": "confirm_ticket",
-                              "preview": {"ticket_type": first_args.get("ticket_type", "咨询"),
-                                          "description": first_args.get("description", "")}})
+    op = state.get("operation_id")
+    ticket = _ticket_call(last.tool_calls) if op else None
+    receipt = None
+    if ticket:
+        preview = _preview(ticket)
+        decision = interrupt({"type": "confirm_ticket", "preview": preview, "operation_id": op})
+        if (not isinstance(decision, dict) or decision.get("operation_id") != op
+                or type(decision.get("confirmed")) is not bool):
+            raise operations.OperationConflict
 
     tool_msgs = []
     actions = list(state.get("suggested_actions", []))
     not_owned = False        # 这一轮有没有人报了不属于自己的订单号
     for tc in last.tool_calls:
-        if tc["name"] == "create_ticket" and decision is not None:
-            if tc is ticket_calls[0]:
-                # resume 值形状守卫:同一 resume 端点服务两种中断,错配(如传了 order_id 字符串)
-                # 一律按未确认处理——宁可让用户重来,不让节点炸
-                if isinstance(decision, dict) and decision.get("confirmed"):
-                    run = await engine.execute_tool_call(tc, cid, specs, confirmed=True,
-                                                        user_id=uid)
+        if tc["name"] == "create_ticket" and ticket is not None:
+            if tc is ticket:
+                if decision["confirmed"]:
+                    run = await engine.execute_tool_call(tc, cid, specs, confirmed=True, user_id=uid,
+                                                         operation_id=op)
+                    receipt = await operations.lookup(uid, cid, op, "confirm_ticket")
+                    if receipt is None:
+                        raise RuntimeError("建单结果待核实，请沿用原申请重试")
                 else:
+                    receipt = await operations.finish(uid, cid, op, "confirm_ticket", preview, False)
                     run = await engine.execute_tool_call(
                         tc, cid, specs, confirmed=False, user_id=uid,
                         deny_note="用户在工单预览卡片上点了取消,本次不建单。请勿再发起,除非用户再次明确要求。")
@@ -423,7 +447,7 @@ async def agent_tools(state) -> dict:
                                              tool_call_id=tc["id"], name="create_ticket",
                                              status="error"))
         else:
-            # 含参数缺失的 create_ticket(decision is None):引擎校验拦下,错误说明回灌
+            # 含参数缺失的 create_ticket，交引擎校验拦下。
             run = await engine.execute_tool_call(tc, cid, specs, user_id=uid)
             if tc["name"] == "query_order" and not business.owns_order(
                     uid, str((tc.get("args") or {}).get("order_id") or "")):
@@ -433,6 +457,9 @@ async def agent_tools(state) -> dict:
     if not_owned:
         actions.append({"type": "select_order", "orders": business.list_user_orders(uid)})
     out = {"messages": tool_msgs}
+    if receipt is not None:
+        out["answer"] = receipt.text
+        tool_msgs.append(AIMessage(content=receipt.text))
     if actions:
         out["suggested_actions"] = actions
     return out

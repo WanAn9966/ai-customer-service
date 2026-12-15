@@ -47,6 +47,12 @@ async def test_http_200_can_fail(frames, expected):
         await parse(frames)
 
 
+async def test_interrupt_preserves_operation_id():
+    cid, row = await parse(['data: {"event":"interrupt","kind":"confirm_ticket","conversation_id":7,'
+                            '"operation_id":"op"}\n\n', 'data: [DONE]\n\n'], "interrupt")
+    assert cid == 7 and row["operation_id"] == "op"
+
+
 async def test_resume_checks_conversation():
     with pytest.raises(StreamFailure, match="wrong_conversation"):
         await parse(['data: {"delta":"a"}\n\ndata: {"event":"done","conversation_id":1}\n\n',

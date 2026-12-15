@@ -32,10 +32,11 @@ class SmokeModel(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         last = messages[-1]
         if last.type == "tool":
-            msg = AIMessage(content="已取消，本次没有建单。")
+            msg = AIMessage(content=last.content)
         elif "建售后工单" in str(last.content):
+            description = str(last.content).split("建售后工单", 1)[1].strip("， ")
             msg = AIMessage(content="", tool_calls=[{"name": "create_ticket", "id": uuid4().hex,
-                "args": {"description": "猫架坍塌", "ticket_type": "售后"}}])
+                "args": {"description": description, "ticket_type": "售后"}}])
         elif "远程监控" in str(messages):
             msg = AIMessage(content="MH-LP100 支持 App 远程监控[1]。")
         else:

@@ -19,6 +19,7 @@ def _fake_state_with_tool_trace():
     return {
         "messages": [HumanMessage("订单 1001 到哪了"), ai, tm, final_ai],
         "conversation_id": 12,
+        "citations": [],
     }
 
 
@@ -40,7 +41,7 @@ def test_agent_endpoint_returns_tool_trace(monkeypatch):
 def test_agent_endpoint_chitchat_has_no_tool_calls(monkeypatch):
     async def fake_run_turn(user_id, message, conversation_id):
         state = {"messages": [HumanMessage("你好"), AIMessage("你好呀,有什么可以帮你?")],
-                 "answer": "你好呀,有什么可以帮你?", "conversation_id": 13}
+                 "answer": "你好呀,有什么可以帮你?", "conversation_id": 13, "citations": []}
         return {"conversation_id": 13, "state": state}
     monkeypatch.setattr(agent.runtime, "run_turn", fake_run_turn)
     client = TestClient(app)
@@ -57,6 +58,7 @@ def test_agent_endpoint_dedups_suggested_actions(monkeypatch):
             "messages": [HumanMessage("投诉"), AIMessage("已收到你的反馈。")],
             "answer": "已收到你的反馈。",
             "conversation_id": 14,
+            "citations": [],
             "suggested_actions": [
                 {"type": "transfer_human"},
                 {"type": "create_ticket", "draft": {"n": 1}},

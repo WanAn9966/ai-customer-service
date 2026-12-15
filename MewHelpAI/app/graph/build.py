@@ -19,6 +19,7 @@ def _builder() -> StateGraph:
     b.add_node("retrieve_knowledge", nodes.retrieve_knowledge)
     b.add_node("confidence_check", nodes.confidence_check)  # 实体节点(trace 门控);判断在其后条件边
     b.add_node("main_agent", nodes.main_agent)
+    b.add_node("prepare_ticket", nodes.prepare_ticket)
     b.add_node("agent_tools", nodes.agent_tools)
     b.add_node("complaint_reply", nodes.complaint_reply)
     b.add_node("script_reply", nodes.script_reply)
@@ -58,12 +59,14 @@ def _builder() -> StateGraph:
     # 主力 Agent ReAct 环
     b.add_conditional_edges("main_agent", lambda s: "policy" if s.get("policy_keys") else should_continue(s), {
         "policy": "policy_answer",
-        "continue": "agent_tools",
+        "continue": "prepare_ticket",
         "stop": "log",
     })
+    b.add_edge("prepare_ticket", "agent_tools")
     b.add_conditional_edges("agent_tools",
-                            lambda s: "fetch_order" if s["route"] == "refund_flow" else "main_agent",
-                            ["fetch_order", "main_agent"])
+                            lambda s: "log" if s.get("answer") else
+                            "fetch_order" if s["route"] == "refund_flow" else "main_agent",
+                            ["fetch_order", "main_agent", "log"])
     # 确定性出口 → 日志 → END
     b.add_edge("complaint_reply", "log")
     b.add_edge("script_reply", "log")

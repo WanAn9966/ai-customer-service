@@ -87,7 +87,9 @@ async def replay(client, case, planned, grader=grade):
                 row.update(status="fail", reason="missing_required_interrupt_or_choice")
                 break
             path = "/api/actions/resume"
-            body = {"order_id" if action == "select" else "confirmed": step["value"]}
+            body = {"user_id": user, "order_id" if action == "select" else "confirmed": step["value"]}
+            if kind == "confirm_ticket":
+                body["operation_id"] = last["operation_id"]
         obs = {"answer": "", "citations": [], "actions": [], "interrupt": None, "preview": {},
                "offered_orders": [], "frames": []}
         try:
@@ -119,6 +121,8 @@ async def replay(client, case, planned, grader=grade):
                 obs.update(answer="".join(ev["delta"] for ev in events if "delta" in ev),
                            interrupt=terminal.get("kind"), preview=terminal.get("preview", {}),
                            offered_orders=[o["order_id"] for o in terminal.get("orders", [])])
+                if obs["interrupt"] == "confirm_ticket":
+                    obs["operation_id"] = terminal["operation_id"]
                 for ev in events:
                     if ev.get("event") in ("actions", "citations"):
                         obs[ev["event"]].extend(ev["items"])

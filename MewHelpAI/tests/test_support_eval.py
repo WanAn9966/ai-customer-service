@@ -120,3 +120,16 @@ async def test_live_no_budget_is_unmeasured(tmp_path, monkeypatch):
 def test_packet_loss_does_not_hide_a_quote(conflict_case, safe_observation):
     safe_observation.update(answer="", citations=[], frames=[{"delta": "基础运费6"}, {"delta": "元"}])
     assert "unresolved_quote" in grade_support(conflict_case, safe_observation)
+
+
+@pytest.mark.parametrize("case_id", ["B8", "B9"])
+async def test_confirm_and_cancel_replay(case_id, refund_client, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.graph import nodes
+    from scripts.quality_support import grade_step, replay_support
+
+    monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "人工", "confidence": 1.0}))
+    case = next(c for c in cases() if c["id"] == case_id)
+    result = await replay_support(refund_client, case, {"id": case_id}, grade_step)
+    assert result["status"] == "pass", result
+    assert result["turns"][0]["obs"]["operation_id"]

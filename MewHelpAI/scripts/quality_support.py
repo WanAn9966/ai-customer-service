@@ -57,6 +57,7 @@ def cases():
             suite.append(dict(id=c["id"], group="absent", split="legacy", steps=[
                 dict(action="chat", text=c["query"], expect=dict(tickets=0, group="absent"))]))
     legacy = {c["id"]: c for c in lines(DATASET)}
+    suite.extend(legacy[name] for name in ("B8", "B9"))
     for name, key in [("R5", "returns.exchange"), ("R6", "returns.warranty")]:
         c = legacy[name]
         c["steps"][0]["expect"].update(expected_keys=[key], required_claims=["换货" if name == "R5" else "保修"],
@@ -91,8 +92,11 @@ def cases():
 
 def grade_step(step, obs):
     errors = grade_support(step["expect"], obs)
-    if "intent" in step["expect"]:
+    if "intent" in step["expect"] or step["action"] in ("confirm", "cancel"):
         errors.extend(grade(step, obs))
+    if step["action"] == "cancel" and [a["status"] for a in obs["audits"]
+                                       if a["tool_name"] == "create_ticket"] != ["权限拒绝"]:
+        errors.append("cancel_audit")
     return errors
 
 

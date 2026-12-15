@@ -27,6 +27,7 @@ class ConversationState(TypedDict, total=False):
     user_id: str
     conversation_id: int
     source_message_id: int
+    operation_id: str | None
     intent: str            # 九类之一(ch08 增「人工」)
     resolved_query: str    # 指代消解+改写后的完整问句(下游检索/判意图都用它)
     intent_confidence: float  # 意图 JSON 的 confidence(0-1)

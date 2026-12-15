@@ -14,7 +14,7 @@ from app.core import summarizer
 from app.core.observability import attach_observability
 from app.config import settings
 from app.core import budget, memory
-from app.db import repository
+from app.db import operations, repository
 from app.graph.build import build_graph
 from app.graph.nodes import resolve_answer
 
@@ -108,7 +108,8 @@ def _graph_input(user_id: str, message: str, cid: int, msg_id: int,
     # messages 有 add_messages reducer(追加=跨轮历史),不清;steps/tokens_used 是本轮预算。
     # ch07:用户消息带 db-{msg_id} 锚点(滑窗与摘要边界对齐);summary 两字段每轮从库刷新。
     return {"messages": [HumanMessage(message, id=f"db-{msg_id}")], "user_id": user_id,
-            "conversation_id": cid, "source_message_id": msg_id, "steps": 0, "tokens_used": 0,
+            "conversation_id": cid, "source_message_id": msg_id, "operation_id": None,
+            "steps": 0, "tokens_used": 0,
             "answer": "", "suggested_actions": [], "evidence": "",
             "evidence_strong": False, "citations": [],
             "evidence_confidence": 0.0, "fallback_source": "", "retrieved_snapshot": [],
@@ -214,7 +215,7 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                 # ch08:负载按中断类型透传(select_order 带 orders,confirm_ticket 带 preview),
                 # 前端按 kind 分发。
                 ev = {"type": "interrupt", "kind": payload.get("type", ""), "conversation_id": cid}
-                for k in ("orders", "preview"):
+                for k in ("orders", "preview", "operation_id"):
                     if payload.get(k) is not None:
                         ev[k] = payload[k]
                 # Drain astream before exposing resume: LangGraph finishes checkpoint writes
@@ -241,6 +242,8 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                         # create_ticket ch08 起确认后真执行,照常发帧
                         if name and name != "submit_refund":
                             yield {"type": "tool", "name": name}
+                    if upd.get("answer"):
+                        yield {"type": "delta", "text": upd["answer"]}
                 if upd.get("suggested_actions"):
                     actions.extend(upd["suggested_actions"])
     if pending_interrupt is not None:
@@ -260,6 +263,15 @@ async def stream_turn(user_id, message, conversation_id) -> AsyncIterator[dict]:
         yield ev
     await settle_layers(cid, None, upto, layer1)   # 流式拿不到终态,内部自取
     await summarizer.maybe_schedule_summary(cid)   # ch07 流吐完再触发(后台跑,不阻塞)
+
+
+async def check_confirmation(conversation_id: int, operation_id: str) -> None:
+    snap = await get_graph().aget_state({"configurable": {"thread_id": str(conversation_id)}})
+    if len(snap.interrupts) != 1:
+        raise operations.OperationConflict
+    card = snap.interrupts[0].value
+    if card.get("type") != "confirm_ticket" or card.get("operation_id") != operation_id:
+        raise operations.OperationConflict
 
 
 async def stream_resume(conversation_id: int, resume_value) -> AsyncIterator[dict]:

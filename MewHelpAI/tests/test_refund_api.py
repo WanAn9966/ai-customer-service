@@ -141,10 +141,12 @@ async def test_manual_receipt_once(refund_client, draft):
     assert not await tickets()
     body = confirm(draft, result)
     a, b = await asyncio.gather(*(refund_client.post(SUBMIT, json=body) for _ in range(2)))
-    assert a.status_code == b.status_code == 200 and a.json() == b.json()
+    assert a.status_code == b.status_code == 200
+    assert a.json()["operation_id"] == result["operation_id"]
+    assert a.json() == dict(b.json(), replayed=not b.json()["replayed"])
     assert "人工核验" in a.json()["status"]
     refund_client.now += timedelta(hours=1)
-    assert (await refund_client.post(SUBMIT, json=body)).json() == a.json()
+    assert (await refund_client.post(SUBMIT, json=body)).json() == dict(a.json(), replayed=True)
     assert (await refund_client.post(PREVIEW, json=draft)).status_code == 409
     ticket, = await tickets()
     assert ticket.ticket_type == "退款" and ticket.ticket_no == a.json()["ticket_no"]
@@ -195,19 +197,5 @@ def test_resume_endpoint_streams(client, monkeypatch):
     assert "refund_form" in body and "[DONE]" in body
 
 
-def test_resume_endpoint_confirmed_branch(client, monkeypatch):
-    """ch08:工单预览卡确认/取消走 confirmed 字段,resume 值为 {"confirmed": bool}。"""
-    async def fake_stream_resume(cid, resume_value):
-        assert cid == 3 and resume_value == {"confirmed": False}
-        yield {"type": "delta", "text": "已取消建单"}
-        yield {"type": "done", "conversation_id": 3}
-    from app.api import actions
-    monkeypatch.setattr(actions.runtime, "stream_resume", fake_stream_resume)
-    r = client.post("/api/actions/resume", json={"conversation_id": 3, "confirmed": False})
-    assert r.status_code == 200 and "已取消建单" in r.text
-
-
 def test_resume_endpoint_requires_one_of(client):
-    """order_id 与 confirmed 都不传 → 400,不进图。"""
-    r = client.post("/api/actions/resume", json={"conversation_id": 3})
-    assert r.status_code == 400
+    assert client.post("/api/actions/resume", json={"conversation_id": 3}).status_code == 422

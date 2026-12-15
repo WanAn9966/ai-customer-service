@@ -4,18 +4,24 @@
 # 简历模版：jianli.xiaolinnote.com
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 
 class CreateTicketRequest(BaseModel):
-    conversation_id: int
-    description: str = Field(min_length=1)
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    user_id: str = Field(min_length=1, max_length=64)
+    conversation_id: int = Field(gt=0)
+    operation_id: str = Field(min_length=1, max_length=36)
+    description: str = Field(min_length=1, pattern=r"\S")
     ticket_type: Literal["售后", "投诉", "咨询"]
 
 
 class CreateTicketResponse(BaseModel):
     ticket_no: str
-    status: str = "已转人工"
+    status: str
+    operation_id: str
+    replayed: bool
 
 
 class RefundDeclaration(BaseModel):
@@ -65,12 +71,24 @@ class CreateRefundRequest(RefundPreviewRequest):
         return value
 
 
-class CreateRefundResponse(BaseModel):
-    ticket_no: str
-    status: str = "退款申请已提交"
+class CreateRefundResponse(CreateTicketResponse):
+    pass
 
 
 class ResumeRequest(BaseModel):
-    conversation_id: int
-    order_id: str | None = Field(default=None, min_length=1)   # ch06 订单选择器点选
-    confirmed: bool | None = None                              # ch08 工单预览 确认/取消
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    conversation_id: int = Field(gt=0)
+    order_id: str | None = Field(default=None, min_length=1)
+    user_id: str | None = Field(default=None, min_length=1, max_length=64)
+    operation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    confirmed: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def validate_action(self):
+        if self.confirmed is None:
+            if self.order_id is None or self.operation_id is not None:
+                raise ValueError("请指定订单或确认工单")
+        elif self.order_id is not None or not self.user_id or not self.operation_id:
+            raise ValueError("确认工单需指定用户与申请，不能同时选择订单")
+        return self

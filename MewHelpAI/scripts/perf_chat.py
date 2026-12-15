@@ -62,6 +62,10 @@ async def observe(response, row, start, expected, known_id):
     cid = terminal.get("conversation_id")
     if type(cid) is not int or cid <= 0 or (known_id is not None and cid != known_id):
         raise StreamFailure("wrong_conversation")
+    if expected == "interrupt":
+        if not isinstance(terminal.get("operation_id"), str) or not terminal["operation_id"]:
+            raise StreamFailure("missing_operation_id")
+        row["operation_id"] = terminal["operation_id"]
     if expected == "done" and not row["text_frames"]:
         raise StreamFailure("empty_answer")
     return cid
@@ -92,6 +96,7 @@ async def session(client, user, case, timeout):
     turns = [first]
     if cancel and not first["error"]:
         turns.append(await request(client, "/api/actions/resume", {"conversation_id": first["cid"],
+                                   "user_id": user, "operation_id": first["operation_id"],
                                    "confirmed": False}, "done", timeout))
     return {"user": user, "scenario": CASES[case["id"]], "turns": turns,
             "session_ms": (time.perf_counter() - start) * 1000}
