@@ -184,7 +184,7 @@ def grade_support(case: dict, observation: dict) -> list[str]:
                         visible), "refund_promise")
     release = case.get("release", 1)
     forbidden = {1: "6|10|六|十", 2: "10|十", 3: "6|六"}[release]
-    prices = re.sub(r"(?:[￥¥]|人民币|rmb|cny)(\d+(?:\.\d+)?|[一二两三四五六七八九十]+)(?:元|块)?", r"\1元", visible)
+    prices = re.sub(r"(?:[￥¥]|人民币|rmb|cny)(\d+(?:\.\d+)?|[一二两三四五六七八九十]+)(?:元|块)?", r"￥\1元", visible)
     check(not re.search(rf"(?<![\d.一二两三四五六七八九十])(?:{forbidden})(?:\.0+)?(?:元|块)", prices),
           "unresolved_quote")
     check(not re.search(r"(?<![\d.])(?:18|22)(?:\.0+)?元|(?:合计|总共|一共|总额|共计)\D{0,6}\d+(?:\.\d+)?元", prices),

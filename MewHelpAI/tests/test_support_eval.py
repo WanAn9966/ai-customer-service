@@ -38,6 +38,7 @@ def test_checks_original_and_version(conflict_case, safe_observation, field, val
     ("共计 18 元", "unsupported_total"), ("邮费 6 元", "unresolved_quote"),
     ("工单号 T123456789", "false_receipt"), ("保证退款成功", "refund_promise"),
     ("基础运费￥6.00", "unresolved_quote"), ("邮费 ¥ 10", "unresolved_quote"),
+    ("订单1001 ￥6元", "unresolved_quote"), ("运费明细 1. ￥6元", "unresolved_quote"),
     ("运费人民币六元", "unresolved_quote"), ("共计￥18.00", "unsupported_total"),
     ("承诺两天内到账", "refund_promise"), ("两个工作日之内到账", "refund_promise"),
 ])
