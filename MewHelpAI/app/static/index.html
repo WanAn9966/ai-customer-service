@@ -1401,7 +1401,7 @@
           if (source.role === "user") addRow("user").textContent = source.content;
           const reply = source.role === "assistant" ? source :
             items[i + 1]?.role === "assistant" ? items[++i] : null;
-          if (reply) {
+          if (reply?.content) {
             const bubble = addRow("bot");
             const textEl = document.createElement("div");
             textEl.className = "bubble-text";

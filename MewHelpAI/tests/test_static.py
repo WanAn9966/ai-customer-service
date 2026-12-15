@@ -15,6 +15,14 @@ def test_history_uses_server_actions_only():
     assert "/messages?user_id=" in html and "interrupt_id" in html
 
 
+def test_history_skips_null_reply_without_skipping_actions():
+    history = client.get("/").text.split("async function switchConversation(cid)")[1]
+    guard = history.index("if (reply?.content) {")
+    render = history.index("renderMarkdown(reply.content)")
+    actions = history.index("if (source.actions.length)")
+    assert guard < render < actions < history.index("if (source.receipt)")
+
+
 def test_root_serves_chat_page():
     resp = client.get("/")
     assert resp.status_code == 200
