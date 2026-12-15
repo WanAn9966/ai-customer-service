@@ -28,6 +28,8 @@ async def chat(client, text, cid=None):
     ("订单1001有质量问题，能申请退款吗", "returns.review"),
     ("订单1001质量问题退款时效", "returns.review"),
     ("订单1001暂时不想申请退款", "returns.review"),
+    ("申请订单1001退款要几天", "returns.review"),
+    ("别帮我给订单1001退款", "returns.review"),
 ])
 async def test_advice_without_refund(refund_client, text, key):
     state = await chat(refund_client, text)
@@ -39,6 +41,9 @@ async def test_advice_without_refund(refund_client, text, key):
 
 @pytest.mark.parametrize("text,action,code", [
     ("订单3003我要退货", "request_info", "MISSING_REASON"),
+    ("请帮我给订单1001退款", "request_info", "MISSING_REASON"),
+    ("申请订单1001退款", "request_info", "MISSING_REASON"),
+    ("质量问题，请为订单号 1001 办理退款", "refund_form", "QUALITY"),
     ("订单3003不想要了，申请退货", "request_info", "MISSING_CONDITION"),
     ("订单1001运输破损，申请退款", "refund_form", "TRANSPORT_DAMAGE"),
     ("订单2002我要退货", None, "UNPAID"),
