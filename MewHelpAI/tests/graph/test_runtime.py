@@ -7,6 +7,15 @@ import pytest
 from app.graph import runtime
 
 
+@pytest.mark.parametrize("ticket, message, text", [
+    ("T123", "已转人工", "已转人工，工单号 T123"), (None, "已取消建单", "已取消建单")])
+def test_receipt_events_keep_original_result(ticket, message, text):
+    from app.db.operations import Receipt
+    receipt = Receipt("op", "SUCCEEDED" if ticket else "CANCELLED", ticket, True, message)
+    assert runtime.receipt_events(7, receipt) == [
+        {"type": "delta", "text": text}, {"type": "done", "conversation_id": 7}]
+
+
 @pytest.fixture()
 def no_summary_task(monkeypatch):
     """屏蔽 ch07 轮后摘要触发(会读真库);触发逻辑本身在 test_summarizer.py 测。"""

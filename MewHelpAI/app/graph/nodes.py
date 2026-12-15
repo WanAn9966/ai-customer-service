@@ -381,6 +381,15 @@ def _preview(tc):
     return {"ticket_type": tc["args"]["ticket_type"], "description": tc["args"]["description"].strip()}
 
 
+def retry_card(state):
+    """只从本轮尚未应答的工具调用还原预览。"""
+    calls = getattr(state["messages"][-1], "tool_calls", None)
+    ticket = _ticket_call(calls) if calls else None
+    if ticket:
+        return {"type": "confirm_ticket", "preview": _preview(ticket),
+                "operation_id": state["operation_id"], "retry": True}
+
+
 async def prepare_ticket(state) -> dict:
     """先持久化首个有效预览。下一节点中断重跑时不再发号。"""
     calls = state["messages"][-1].tool_calls
@@ -421,7 +430,10 @@ async def agent_tools(state) -> dict:
     receipt = None
     if ticket:
         preview = _preview(ticket)
-        decision = interrupt({"type": "confirm_ticket", "preview": preview, "operation_id": op})
+        card = {"type": "confirm_ticket", "preview": preview, "operation_id": op}
+        if state["route"] == "retry_ticket":
+            card["retry"] = True
+        decision = interrupt(card)
         if (not isinstance(decision, dict) or decision.get("operation_id") != op
                 or type(decision.get("confirmed")) is not bool):
             raise operations.OperationConflict
@@ -435,9 +447,10 @@ async def agent_tools(state) -> dict:
                 if decision["confirmed"]:
                     run = await engine.execute_tool_call(tc, cid, specs, confirmed=True, user_id=uid,
                                                          operation_id=op)
-                    receipt = await operations.lookup(uid, cid, op, "confirm_ticket")
+                    receipt = await operations.lookup(uid, cid, op, "confirm_ticket", require_active=True)
                     if receipt is None:
-                        raise RuntimeError("建单结果待核实，请沿用原申请重试")
+                        # 写工具不自动重试。事务仍为 PENDING 才允许用户重新决定。
+                        return {"route": "retry_ticket"}
                 else:
                     receipt = await operations.finish(uid, cid, op, "confirm_ticket", preview, False)
                     run = await engine.execute_tool_call(

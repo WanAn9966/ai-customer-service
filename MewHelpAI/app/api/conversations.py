@@ -27,6 +27,11 @@ async def list_messages(conversation_id: int, user_id: str):
         msgs = await repository.list_dialog_messages(conversation_id)
         try:
             card = await runtime.current_card(user_id, conversation_id)
+        except runtime.CheckpointError:
+            card = None  # 仅展示 SQL 可核实的表单与回执
+        except operations.OperationNotFound:
+            raise HTTPException(404, "会话不存在")
+        try:
             history = await operations.history(user_id, conversation_id, card)
         except operations.OperationNotFound:
             raise HTTPException(404, "会话不存在")

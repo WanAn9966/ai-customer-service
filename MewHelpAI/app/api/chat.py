@@ -49,6 +49,10 @@ async def chat(req: ChatRequest):
             for f in _sse_error("会话不存在"):
                 yield f
             return
+        except runtime.CheckpointError:
+            for f in _sse_error("无法继续本次对话，请开启新会话。原申请回执可在历史中查看"):
+                yield f
+            return
         except SQLAlchemyError:
             logger.exception("数据库错误 user_id=%s", req.user_id)
             for f in _sse_error("数据库暂时不可用,请稍后重试"):

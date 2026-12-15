@@ -102,7 +102,9 @@ async def test_confirmation_expires_before_stream(refund_client, confirmation):
 async def test_write_error_no_success_message(refund_client, confirmation, monkeypatch):
     monkeypatch.setattr(repository, "insert_ticket", AsyncMock(side_effect=SQLAlchemyError("rollback")))
     response = await refund_client.post(RESUME, json=dict(confirmation, confirmed=True))
-    assert "event: error" in response.text and "delta" not in response.text and "[DONE]" not in response.text
+    events, card = parse_sse(response)
+    assert card["kind"] == "confirm_ticket" and card["operation_id"] == confirmation["operation_id"]
+    assert card["retry"] is True and all("delta" not in event for event in events)
 
 
 async def test_unrelated_confirmation_does_not_advance(refund_client, confirmation):

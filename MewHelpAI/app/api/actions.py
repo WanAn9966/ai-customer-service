@@ -47,7 +47,7 @@ async def _action_result(action):
         raise HTTPException(404, "未找到对应的申请")
     except operations.OperationConflict:
         raise HTTPException(409, "申请已变更或失效，请核对原申请")
-    except SQLAlchemyError:
+    except (SQLAlchemyError, TimeoutError, runtime.CheckpointError):
         logger.exception("申请服务不可用")
         raise HTTPException(503, "暂时无法核实申请状态，请沿用原申请重试")
 
@@ -77,6 +77,7 @@ async def _locked_resume(req: ResumeRequest):
 @router.post("/api/actions/resume")
 async def resume_action(req: ResumeRequest = Depends(_locked_resume)):
     receipt = None
+    restored = None
     resume_value = req.order_id
     if req.confirmed is not None:
         receipt = await _action_result(operations.lookup(
@@ -85,15 +86,19 @@ async def resume_action(req: ResumeRequest = Depends(_locked_resume)):
             if (receipt.status == "SUCCEEDED") != req.confirmed:
                 raise HTTPException(409, "该申请已处理，不能更改决定")
         else:
-            await _action_result(runtime.check_confirmation(req.user_id, req.conversation_id, req.operation_id))
+            restored = await _action_result(runtime.check_confirmation(req.user_id, req.conversation_id, req.operation_id))
             resume_value = {"confirmed": req.confirmed, "operation_id": req.operation_id}
     else:
         await _action_result(runtime.check_selection(req.user_id, req.conversation_id, req.interrupt_id, req.order_id))
 
     async def events():
         if receipt:
-            yield {"type": "delta", "text": receipt.text}
-            yield {"type": "done", "conversation_id": req.conversation_id}
+            await runtime.settle_receipt(req.user_id, req.conversation_id, receipt)
+            for event in runtime.receipt_events(req.conversation_id, receipt):
+                yield event
+        elif restored:
+            yield {"type": "interrupt", "kind": "confirm_ticket", "conversation_id": req.conversation_id,
+                   "operation_id": req.operation_id, "preview": restored["preview"], "retry": True}
         else:
             async for event in runtime.stream_resume(req.conversation_id, resume_value):
                 yield event
@@ -121,7 +126,7 @@ async def resume_action(req: ResumeRequest = Depends(_locked_resume)):
         except Exception:
             logger.exception("续跑失败 conv=%s", req.conversation_id)
             yield "event: error\n"
-            yield _sse({"message": "上游暂时不可用,请稍后重试"})
+            yield _sse({"message": "暂时无法核实，请沿用原申请重试"})
             return
         yield "data: [DONE]\n\n"
 

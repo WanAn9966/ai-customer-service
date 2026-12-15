@@ -21,6 +21,7 @@ def _builder() -> StateGraph:
     b.add_node("main_agent", nodes.main_agent)
     b.add_node("prepare_ticket", nodes.prepare_ticket)
     b.add_node("agent_tools", nodes.agent_tools)
+    b.add_node("retry_ticket", nodes.agent_tools)
     b.add_node("complaint_reply", nodes.complaint_reply)
     b.add_node("script_reply", nodes.script_reply)
     b.add_node("fallback_reply", nodes.fallback_reply)
@@ -63,10 +64,12 @@ def _builder() -> StateGraph:
         "stop": "log",
     })
     b.add_edge("prepare_ticket", "agent_tools")
-    b.add_conditional_edges("agent_tools",
-                            lambda s: "log" if s.get("answer") else
-                            "fetch_order" if s["route"] == "refund_flow" else "main_agent",
-                            ["fetch_order", "main_agent", "log"])
+    for node in ("agent_tools", "retry_ticket"):
+        b.add_conditional_edges(node,
+                                lambda s: "log" if s.get("answer") else
+                                "retry_ticket" if s["route"] == "retry_ticket" else
+                                "fetch_order" if s["route"] == "refund_flow" else "main_agent",
+                                ["fetch_order", "main_agent", "retry_ticket", "log"])
     # 确定性出口 → 日志 → END
     b.add_edge("complaint_reply", "log")
     b.add_edge("script_reply", "log")

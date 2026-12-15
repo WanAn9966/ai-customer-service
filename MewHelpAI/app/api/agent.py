@@ -38,6 +38,8 @@ async def run_agent(req: AgentRequest) -> AgentResponse:
         out = await runtime.run_turn(req.user_id, req.message, req.conversation_id)
     except runtime.ConversationNotFound:
         raise HTTPException(status_code=404, detail="会话不存在")
+    except runtime.CheckpointError:
+        raise HTTPException(status_code=503, detail="无法继续本次对话，请开启新会话。原申请回执可在历史中查看")
     except SQLAlchemyError:
         logger.exception("数据库错误 user_id=%s", req.user_id)
         raise HTTPException(status_code=503, detail="数据库暂时不可用,请稍后重试")

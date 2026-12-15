@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from langchain_core.messages import HumanMessage, RemoveMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
@@ -19,7 +19,7 @@ from app.config import settings
 from app.core import budget, memory
 from app.db import operations, repository
 from app.graph.build import build_graph
-from app.graph.nodes import resolve_answer
+from app.graph.nodes import resolve_answer, retry_card
 from app.tools import business
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,10 @@ async def conversation_guard(cid: int):
 
 
 class ConversationNotFound(Exception):
+    pass
+
+
+class CheckpointError(Exception):
     pass
 
 
@@ -159,16 +163,28 @@ def _card(interrupt):
 
 
 async def _snapshot(cid):
-    return await get_graph().aget_state({"configurable": {"thread_id": str(cid)}})
+    try:
+        return await get_graph().aget_state({"configurable": {"thread_id": str(cid)}})
+    except Exception as exc:
+        logger.exception("会话快照读取失败 conv=%s", cid)
+        raise CheckpointError from exc
 
 
 async def current_card(uid, cid):
-    snap = await _snapshot(cid)
-    if len(snap.interrupts) != 1:
+    return _current_card(await _snapshot(cid), uid, cid)
+
+
+def _current_card(snap, uid, cid):
+    if len(snap.interrupts) == 1:
+        card = _card(snap.interrupts[0])
+    elif not snap.interrupts and not snap.next and snap.values.get("operation_id"):
+        card = retry_card(snap.values)
+        if not card:
+            return None
+    else:
         return None
     if snap.values["user_id"] != uid or snap.values["conversation_id"] != cid:
         raise operations.OperationNotFound
-    card = _card(snap.interrupts[0])
     if card["type"] == "select_order":
         if not card.get("expires_at") or operations.now() >= datetime.fromisoformat(card["expires_at"]):
             return None
@@ -235,10 +251,10 @@ async def _new_turn(user_id, message, conversation_id):
             _, summary, upto, layer1 = await _ensure_conversation(user_id, cid)
             snap = await _snapshot(cid)
             # 选单只存在于 checkpoint，新的图输入自动替换。写操作先核实业务结果。
-            if snap.interrupts:
-                card = snap.interrupts[0].value
-                if card.get("operation_id"):
-                    await operations.supersede_confirmation(user_id, cid, card["operation_id"])
+            op = snap.values.get("operation_id")
+            if op and (snap.interrupts or not snap.values.get("answer")):
+                await operations.supersede_confirmation(user_id, cid, op)
+            if snap.interrupts or op:
                 last = snap.values["messages"][-1]
                 if getattr(last, "tool_calls", None):
                     unfinished = RemoveMessage(id=last.id)
@@ -298,7 +314,7 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                 # ch08:负载按中断类型透传(select_order 带 orders,confirm_ticket 带 preview),
                 # 前端按 kind 分发。
                 ev = {"type": "interrupt", "kind": payload.get("type", ""), "conversation_id": cid}
-                for k in ("orders", "preview", "operation_id", "interrupt_id"):
+                for k in ("orders", "preview", "operation_id", "interrupt_id", "retry"):
                     if payload.get(k) is not None:
                         ev[k] = payload[k]
                 # Drain astream before exposing resume: LangGraph finishes checkpoint writes
@@ -318,7 +334,7 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                 if node == "main_agent" and not direct and upd.get("messages"):
                     if not upd["messages"][-1].tool_calls:
                         yield {"type": "delta", "text": resolve_answer(upd)}
-                if node == "agent_tools":
+                if node in ("agent_tools", "retry_ticket"):
                     for m in upd.get("messages", []):
                         name = getattr(m, "name", None)
                         # submit_refund 仍是「拦成前端表单」的合成消息,不发工具帧;
@@ -346,9 +362,44 @@ async def stream_turn(user_id, message, conversation_id) -> AsyncIterator[dict]:
         await summarizer.maybe_schedule_summary(cid)
 
 
-async def check_confirmation(uid: str, conversation_id: int, operation_id: str) -> None:
-    card = await current_card(uid, conversation_id)
+def receipt_events(cid: int, receipt: operations.Receipt) -> list[dict]:
+    return [{"type": "delta", "text": receipt.text}, {"type": "done", "conversation_id": cid}]
+
+
+async def settle_receipt(uid: str, cid: int, receipt: operations.Receipt):
+    """只补齐同一张卡的图状态。回执已提交，任何 checkpoint 故障都不应阻塞返回。"""
+    try:
+        snap = await _snapshot(cid)
+        card = _current_card(snap, uid, cid)
+        if (not snap.interrupts or not card or card["type"] != "confirm_ticket" or card["operation_id"] != receipt.operation_id
+                or snap.values.get("operation_id") != receipt.operation_id):
+            return
+        last = snap.values["messages"][-1]
+        messages = [RemoveMessage(id=last.id)] if getattr(last, "tool_calls", None) else []
+        messages.append(AIMessage(content=receipt.text))
+        await get_graph().aupdate_state(snap.config, {"messages": messages, "answer": receipt.text}, as_node="log")
+    except Exception:
+        logger.exception("图状态未恢复，沿用已提交回执 conv=%s", cid)
+
+
+async def check_confirmation(uid: str, cid: int, operation_id: str):
+    snap = await _snapshot(cid)
+    if (snap.values.get("operation_id") != operation_id or snap.values.get("user_id") != uid
+            or snap.values.get("conversation_id") != cid):
+        raise operations.OperationConflict
+    card = _current_card(snap, uid, cid)
     if not card or card["type"] != "confirm_ticket" or card["operation_id"] != operation_id:
+        raise operations.OperationConflict
+    if not snap.next or any(task.error for task in snap.tasks):
+        # 失败任务可能缓存了上次的 resume 值，必须先换一个任务再接收新的决定。
+        if not retry_card(snap.values):
+            raise operations.OperationConflict
+        await get_graph().aupdate_state(snap.config, {"route": "retry_ticket", "answer": ""}, as_node="agent_tools")
+        await get_graph().ainvoke(None, {"configurable": {"thread_id": str(cid)}})
+        card = await current_card(uid, cid)
+        if card and card.get("operation_id") == operation_id and card.get("retry"):
+            # 图已结束时先把原卡交还用户，不能用本次请求绕过中断。
+            return None if snap.interrupts else card
         raise operations.OperationConflict
 
 

@@ -907,18 +907,21 @@
     const ticketErr = document.getElementById("ticketErr");
     const ticketSubmit = document.getElementById("ticketSubmit");
     const ticketCancel = document.getElementById("ticketCancel");
+    const pendingTickets = new WeakMap();
     let ticketForm = null;
 
     function openTicketModal(trigger, action) {
       if (action.conversation_id !== getConversationId() || action.user_id !== getUserId()) return;
       ticketForm = { trigger, action };
-      ticketType.value = "";          // 不预选,强制用户选
-      ticketDesc.value = "";          // 留空,用户自己写
+      const pending = pendingTickets.get(action);
+      ticketType.value = pending ? pending.ticket_type : "";
+      ticketDesc.value = pending ? pending.description : "";
+      ticketType.disabled = ticketDesc.disabled = !!pending;
       ticketErr.textContent = "";
       ticketSubmit.disabled = false;
-      ticketSubmit.textContent = "提交工单";
+      ticketSubmit.textContent = pending ? "重试原申请" : "提交工单";
       ticketMask.classList.add("open");
-      ticketDesc.focus();
+      (pending ? ticketSubmit : ticketDesc).focus();
     }
     function closeTicketModal() {
       ticketMask.classList.remove("open");
@@ -944,18 +947,26 @@
       ticketErr.textContent = "";
       ticketSubmit.disabled = true;
       ticketSubmit.textContent = "提交中…";
+      const body = pendingTickets.get(current.action) ??
+        { user_id, conversation_id, operation_id, description: desc, ticket_type: type };
+      pendingTickets.set(current.action, body);
+      ticketType.disabled = ticketDesc.disabled = true;
       try {
         const resp = await fetch("/api/actions/create-ticket", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user_id, conversation_id, operation_id, description: desc, ticket_type: type }),
+          body: JSON.stringify(body),
         });
         const data = await resp.json();
+        if (resp.status < 500) pendingTickets.delete(current.action);
         if (ticketForm !== current) return;
         if (!resp.ok) {
           if (resp.status === 409 || resp.status === 404) {
             current.trigger.disabled = true;
             ticketErr.textContent = "申请已变更或失效，请刷新查看原申请";
             ticketSubmit.textContent = "申请已失效";
+          } else if (resp.status < 500) {
+            ticketType.disabled = ticketDesc.disabled = false;
+            ticketErr.textContent = "请核对申请信息";
           } else ticketErr.textContent = "暂时无法核实，请重试原申请";
           return;
         }
@@ -970,7 +981,7 @@
       } finally {
         if (ticketForm === current && !current.trigger.disabled) {
           ticketSubmit.disabled = false;
-          ticketSubmit.textContent = "重试原申请";
+          ticketSubmit.textContent = pendingTickets.has(current.action) ? "重试原申请" : "提交工单";
         }
       }
     });
@@ -990,6 +1001,7 @@
     };
     // 响应丢失时保留本次发送的原文，重新打开同一草稿也能先取回修订号。
     const pendingPreviews = new WeakMap();
+    const pendingRefunds = new WeakMap();
     let refund = null;
 
     function addRefundField(key, value) {
@@ -1018,7 +1030,7 @@
     }
     function openRefundModal(trigger, draft) {
       if (draft.user_id !== getUserId() || draft.conversation_id !== getConversationId()) return;
-      refund = { trigger, draft, pending: false, confirmation: null };
+      refund = { trigger, draft, pending: false, confirmation: pendingRefunds.get(draft) };
       refundReason.disabled = false;
       refundOrder.value = draft.order_id;
       if (draft.reason === null) refundReason.selectedIndex = 0;
@@ -1026,6 +1038,15 @@
       refundFields.replaceChildren();
       for (const [key, value] of Object.entries(draft.declared)) addRefundField(key, value);
       refundMask.classList.add("open");
+      if (refund.confirmation) {
+        for (const el of refundMask.querySelectorAll("select,textarea")) el.disabled = true;
+        refundSubmit.disabled = false;
+        refundSubmit.textContent = "重试原申请";
+        refundResult.textContent = "";
+        refundErr.textContent = "暂时无法核实，请重试原申请";
+        refundSubmit.focus();
+        return;
+      }
       refundReason.focus();
       checkRefund();
     }
@@ -1063,6 +1084,7 @@
       refund.pending = true;
       refundCancel.disabled = refundSubmit.disabled = true;
       if (confirmation) {
+        pendingRefunds.set(draft, confirmation);
         refundSubmit.textContent = "提交中…";
         for (const el of refundMask.querySelectorAll("select,textarea")) el.disabled = true;
       }
@@ -1075,7 +1097,7 @@
           body,
         });
         const data = await resp.json();
-        if (!confirmation && resp.status < 500) pendingPreviews.delete(draft);
+        if (resp.status < 500) (confirmation ? pendingRefunds : pendingPreviews).delete(draft);
         if (!resp.ok) {
           if (resp.status === 404 || (!confirmation && resp.status === 409)) {
             refund.trigger.disabled = true;
@@ -1116,7 +1138,9 @@
         refundSubmit.disabled = false;
       } finally {
         refundCancel.disabled = false;
-        for (const el of refundMask.querySelectorAll("select,textarea")) el.disabled = !!refund?.trigger.disabled;
+        for (const el of refundMask.querySelectorAll("select,textarea")) {
+          el.disabled = !!refund?.trigger.disabled || pendingRefunds.has(draft);
+        }
         if (refund) {
           refund.pending = false;
           if (refund.changed) {
@@ -1202,7 +1226,7 @@
     }
 
     // ---------- ch08:工单预览确认卡(interrupt confirm_ticket → 确认提交/取消 → resume 续跑)----------
-    function renderTicketConfirm(bubble, { preview, conversation_id, operation_id }) {
+    function renderTicketConfirm(bubble, { preview, conversation_id, operation_id, retry }) {
       const user_id = getUserId();
       if (!operation_id || !preview) {
         bubble.textContent = "工单预览已失效，请重新发起";
@@ -1210,7 +1234,7 @@
       }
       const intro = document.createElement("div");
       intro.className = "bubble-text";
-      intro.textContent = "请确认工单信息:";
+      intro.textContent = retry ? "请重新确认原工单或取消" : "请确认工单信息";
       bubble.appendChild(intro);
       const card = document.createElement("div");
       card.className = "ticket-confirm";
@@ -1232,7 +1256,7 @@
           if (await resumeCard({ user_id, conversation_id, operation_id, confirmed },
                                confirmed ? "确认提交工单" : "取消建单")) {
             card.classList.remove("decided");
-            btns.querySelectorAll("button").forEach((b) => (b.disabled = false));
+            btn.disabled = false;
           }
         });
         return btn;
@@ -1257,12 +1281,12 @@
         const frames = buffer.split("\n\n");
         buffer = frames.pop() ?? "";
         for (const frame of frames) {
-          if (frame.startsWith("event: error")) throw new Error("stream error");
           const line = frame.split("\n").find((l) => l.startsWith("data: "));
           if (!line) continue;
           const payload = line.slice(6);
           if (payload === "[DONE]") return;
           const data = JSON.parse(payload);
+          if (frame.startsWith("event: error")) throw Object.assign(new Error(data.message), { streamError: true });
           if (data.event === "tool") on.tool && on.tool(data.name);
           else if (data.event === "citations") on.citations && on.citations(data.items || []);
           else if (data.event === "interrupt") {
@@ -1344,7 +1368,7 @@
         }));
       } catch (err) {
         bubble.className = "bubble error";
-        bubble.textContent = "回复失败,请稍后重试";
+        bubble.textContent = err.streamError ? err.message : "回复失败,请稍后重试";
       } finally {
         setBusy(false);
         loadConversations();   // ch07:每轮后刷新侧栏(新会话入列/摘要标记更新)
