@@ -44,6 +44,22 @@ async def test_retry_same_action(source, refund_client):
     assert (await repository.get_conversation(cid)).status == "已转人工"
 
 
+async def test_confirm_retry_keeps_original_trace(source):
+    uid, cid, _ = source
+    original = dict(TICKET, tool_call_id="first")
+    op = await issue(*source, "confirm_ticket", original)
+    retry = dict(TICKET, description="  催发货 ", tool_call_id="before")
+    assert await issue(*source, "confirm_ticket", retry) == op
+    first = await finish(uid, cid, op, "confirm_ticket", TICKET, True)
+    assert await issue(*source, "confirm_ticket", dict(retry, tool_call_id="after")) == op
+    with pytest.raises(OperationConflict):
+        await issue(*source, "confirm_ticket", dict(original, description="换货"))
+    async with base.async_session() as session:
+        assert (await session.get(SupportOperation, op)).payload == original
+    assert (await lookup(uid, cid, op)).ticket_no == first.ticket_no
+    assert len(await tickets()) == 1
+
+
 async def test_bound_preview_and_cancel(source):
     uid, cid, _ = source
     op = await issue(*source, "confirm_ticket", dict(TICKET, tool_call_id="t"))

@@ -69,22 +69,22 @@ async def issue(uid: str, cid: int, source_id: int, kind: str, payload: dict) ->
         if op_id is None:
             raise OperationConflict
         return op_id
-    if kind == "confirm_ticket":
-        payload = {**payload, **_ticket(payload)}
-    elif kind != "ticket_form":
+    if kind not in ("confirm_ticket", "ticket_form"):
         raise OperationConflict
+    fields = _ticket(payload) if kind == "confirm_ticket" else payload
     async with base.async_session.begin() as session:
         await _owner(session, **identity)
         existing = await session.scalar(select(SupportOperation).filter_by(
             **identity, kind=kind, revision=1))
         if existing:
-            if existing.status == "SUPERSEDED" or existing.payload != payload:
+            previous = _ticket(existing.payload) if kind == "confirm_ticket" else existing.payload
+            if existing.status == "SUPERSEDED" or previous != fields:
                 raise OperationConflict
             return existing.operation_id
         op_id = str(uuid4())
         session.add(SupportOperation(
             **identity, kind=kind, revision=1, operation_id=op_id, status="PENDING",
-            payload=payload, expires_at=_utc(now()) + timedelta(minutes=30)))
+            payload={**payload, **fields}, expires_at=_utc(now()) + timedelta(minutes=30)))
         return op_id
 
 
