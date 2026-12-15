@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import sqlite3
 import subprocess
 import sys
@@ -22,6 +23,8 @@ from httpx_sse import EventSource, SSEError
 from scripts.eval_quality import DATASET, ROOT, lines, write
 
 CASES = {"S1": "chat", "K2": "knowledge", "B8": "cancel"}
+RACES = {"ticket_form": "我要投诉", "refund": "订单1001有质量问题，请提交退款申请",
+         "confirm_ticket": "建售后工单，猫架坍塌"}
 OUTPUT = ROOT / "data/perf_runs"
 
 
@@ -32,6 +35,8 @@ class StreamFailure(ValueError):
 async def observe(response, row, start, expected, known_id):
     response.raise_for_status()
     terminal = None
+    parts = []
+    tool_calls = 0
     ended = False
     async for event in EventSource(response).aiter_sse():
         elapsed = (time.perf_counter() - start) * 1000
@@ -47,7 +52,12 @@ async def observe(response, row, start, expected, known_id):
         payload = event.json()
         if not isinstance(payload, dict):
             raise StreamFailure("invalid_payload")
+        if payload.get("event") == "actions":
+            row["actions"] = payload["items"]
+        if payload.get("event") == "tool" and payload.get("name") == "create_ticket":
+            tool_calls += 1
         if isinstance(payload.get("delta"), str) and payload["delta"].strip():
+            parts.append(payload["delta"])
             if row["first_text_ms"] is None:
                 row["first_text_ms"] = elapsed
             row["text_frames"] += 1
@@ -68,6 +78,15 @@ async def observe(response, row, start, expected, known_id):
         row["operation_id"] = terminal["operation_id"]
     if expected == "done" and not row["text_frames"]:
         raise StreamFailure("empty_answer")
+    row["terminal"] = terminal["event"]
+    text = "".join(parts)
+    numbers = re.findall(r"T[0-9]{24}(?![0-9])", text)
+    if numbers:
+        if len(numbers) != 1 or tool_calls > 1:
+            raise StreamFailure("ambiguous_receipt")
+        row.update(ticket_no=numbers[0], replayed=tool_calls == 0)
+    if "已取消建单" in text:
+        row["cancelled"] = True
     return cid
 
 
@@ -79,13 +98,92 @@ async def request(client, path, body, expected, timeout):
         async with asyncio.timeout(timeout):
             async with client.stream("POST", path, json=body) as response:
                 row["http_status"] = response.status_code
-                row["cid"] = await observe(response, row, start, expected, body.get("conversation_id"))
+                if expected in ("preview", "receipt"):
+                    response.raise_for_status()
+                    await response.aread()
+                    data = response.json()
+                    if not isinstance(data, dict) or not data.get("operation_id"):
+                        raise StreamFailure("missing_operation_id")
+                    if expected == "preview":
+                        row.update(operation_id=data["operation_id"], revision=data["revision"])
+                    elif (data["operation_id"] != body["operation_id"] or not data["ticket_no"]
+                          or type(data["replayed"]) is not bool):
+                        raise StreamFailure("invalid_receipt")
+                    else:
+                        row.update(ticket_no=data["ticket_no"], replayed=data["replayed"])
+                else:
+                    row["cid"] = await observe(response, row, start, expected, body.get("conversation_id"))
     except StreamFailure as exc:
         row["error"] = str(exc)
-    except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, SSEError) as exc:
+    except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, SSEError, KeyError) as exc:
         row["error"] = type(exc).__name__
     row["duration_ms"] = (time.perf_counter() - start) * 1000
     return row
+
+
+def verify_group(rows: list[dict], ticket_count: int) -> list[str]:
+    errors = []
+    if ticket_count != 1:
+        errors.append("duplicate_ticket" if ticket_count > 1 else "missing_ticket")
+    if not rows:
+        errors.append("missing_response")
+    if any(r["error"] for r in rows):
+        errors.append("response_failure")
+    if not rows or not rows[0].get("ticket_no") or any(
+            r.get("ticket_no") != rows[0]["ticket_no"] for r in rows):
+        errors.append("receipt_mismatch")
+    if sum(r.get("replayed") is False for r in rows) != 1 or any(
+            type(r.get("replayed")) is not bool for r in rows):
+        errors.append("first_count")
+    return errors
+
+
+async def race_group(client: httpx.AsyncClient, kind: str, concurrency: int) -> list[dict]:
+    user = "race-" + uuid4().hex
+    timeout = client.timeout.read
+    tool = kind in ("confirm_ticket", "cancel")
+    chat = await request(client, "/api/chat", dict(user_id=user, message=RACES["confirm_ticket" if tool else kind]),
+                         "interrupt" if tool else "done", timeout)
+    steps = [dict(chat, user=user, phase="prepare")]
+    if chat["error"]:
+        return steps
+    identity = dict(user_id=user, conversation_id=chat["cid"])
+    if tool:
+        path = "/api/actions/resume"
+        body = dict(identity, operation_id=chat["operation_id"], confirmed=True)
+        if kind == "cancel":
+            cancel = await request(client, path, dict(body, confirmed=False), "done", timeout)
+            steps.append(dict(cancel, phase="prepare"))
+            if cancel["error"] or not cancel.get("cancelled"):
+                return steps
+    else:
+        action = "create_ticket" if kind == "ticket_form" else "refund_form"
+        cards = [a for a in chat.get("actions", []) if a["type"] == action]
+        if len(cards) != 1:
+            steps[0]["error"] = "missing_card"
+            return steps
+        card, = cards
+        draft = card["draft"]
+        if kind == "ticket_form":
+            path = "/api/actions/create-ticket"
+            body = dict(identity, operation_id=card["operation_id"], **draft)
+        else:
+            path = "/api/actions/create-refund"
+            preview = await request(client, "/api/actions/refund-preview", draft, "preview", timeout)
+            steps.append(dict(preview, phase="prepare"))
+            if preview["error"]:
+                return steps
+            body = dict(draft, operation_id=preview["operation_id"], revision=preview["revision"], confirmed=True)
+    gate = asyncio.Barrier(concurrency)
+
+    async def submit():
+        await gate.wait()
+        row = await request(client, path, body, "done" if tool else "receipt", timeout)
+        if kind != "cancel" and not row["error"] and not row.get("ticket_no"):
+            row["error"] = "missing_receipt"
+        return dict(row, phase="submit", operation_id=body["operation_id"])
+
+    return steps + await asyncio.gather(*(submit() for _ in range(concurrency)))
 
 
 async def session(client, user, case, timeout):
@@ -178,6 +276,65 @@ async def stage(client, db, label, vus, count, cases, timeout, dest):
     return result
 
 
+def check_race(db, kind, steps, rows, concurrency):
+    if len(rows) != concurrency:
+        return ["missing_response"]
+    cid = steps[0]["cid"]
+    op = rows[0]["operation_id"]
+    record = db.execute("SELECT status, receipt FROM support_operations WHERE operation_id=? AND "
+                        "conversation_id=? AND user_id=? AND kind=?",
+                        (op, cid, steps[0]["user"], "confirm_ticket" if kind == "cancel" else kind)).fetchone()
+    tickets = db.execute("SELECT ticket_no FROM tickets WHERE conversation_id=?", (cid,)).fetchall()
+    if not record or not record[1]:
+        return ["missing_receipt"]
+    status, receipt = record[0], json.loads(record[1])
+    if kind == "cancel":
+        audits = db.execute("SELECT status FROM tool_audit_logs WHERE conversation_id=? AND tool_name='create_ticket'",
+                            (cid,)).fetchall()
+        if (tickets or status != "CANCELLED" or receipt["ticket_no"] is not None or audits != [("权限拒绝",)]
+                or not all(r.get("http_status") == 409 for r in rows)):
+            return ["cancel_outcome"]
+        return []
+    errors = verify_group(rows, len(tickets))
+    if (status != "SUCCEEDED" or tickets != [(receipt["ticket_no"],)]
+            or rows[0].get("ticket_no") != receipt["ticket_no"]):
+        errors.append("database_mismatch")
+    return errors
+
+
+async def race_stage(client, db, dest, kind, concurrency, groups):
+    errors = Counter()
+    submissions = []
+    passed = prepared = 0
+    started = time.perf_counter()
+    with (dest / "races.jsonl").open("a", encoding="utf-8") as f:
+        for _ in range(groups):
+            steps = await race_group(client, kind, concurrency)
+            rows = [s for s in steps if s["phase"] == "submit"]
+            failures = check_race(db, kind, steps, rows, concurrency)
+            errors.update(failures)
+            passed += not failures
+            prepared += len(steps) - len(rows)
+            submissions.extend(rows)
+            f.write(json.dumps(dict(kind=kind, concurrency=concurrency, steps=steps, errors=failures),
+                               ensure_ascii=False) + "\n")
+    good = [r for r in submissions if not r["error"]]
+    conflicts = sum(r.get("http_status") == 409 for r in submissions)
+    first = [r for r in good if r.get("replayed") is False]
+    replays = [r for r in good if r.get("replayed") is True]
+    result = dict(kind=kind, concurrency=concurrency, groups=groups, passed=passed, prepared=prepared,
+                  seconds=round(time.perf_counter() - started, 3), planned=groups * concurrency,
+                  submitted=len(submissions), first=len(first), replays=len(replays), conflicts=conflicts,
+                  failed=len(submissions) - len(good) - conflicts, errors=dict(errors),
+                  first_ms=percentiles([r["duration_ms"] for r in first]),
+                  replay_ms=percentiles([r["duration_ms"] for r in replays]),
+                  first_text_ms=percentiles([r["first_text_ms"] for r in good if r["first_text_ms"] is not None]),
+                  request_ms=percentiles([r["duration_ms"] for r in good]))
+    print(f"{kind} x{concurrency}: {passed}/{groups}, {len(first)} first, {len(replays)} replay, "
+          f"{conflicts} conflicts, {result['failed']} failed, errors {dict(errors)}", flush=True)
+    return result
+
+
 async def run(args, dest):
     mode = "ollama" if args.model else "fixture"
     cases = [c for c in lines(DATASET) if c["id"] in ({"K2"} if args.model else CASES)]
@@ -191,6 +348,9 @@ async def run(args, dest):
                                   ("app/graph/runtime.py", "scripts/perf_chat.py", "scripts/perf_server.py",
                                    "scripts/quality_smoke.py", "tests/data/agent_quality_v1.jsonl")},
                 "started_utc": datetime.now(timezone.utc).isoformat()}
+    if args.same_action:
+        del manifest["sessions_per_level"], manifest["repeats"]
+        manifest.update(groups=args.groups, case_ids=[*RACES, "cancel"])
     cmd = [sys.executable, "-m", "scripts.perf_server", str(dest), "--ollama-port", str(args.ollama_port)]
     if args.model:
         async with httpx.AsyncClient(trust_env=False, base_url=f"http://127.0.0.1:{args.ollama_port}") as local:
@@ -218,6 +378,14 @@ async def run(args, dest):
                     max_keepalive_connections=max(args.levels))) as client:
                 db = sqlite3.connect(dest / "business.sqlite")
                 try:
+                    if args.same_action:
+                        for vus in args.levels:
+                            for kind in (*RACES, "cancel"):
+                                result = await race_stage(client, db, dest, kind, vus,
+                                                          1 if kind == "cancel" else args.groups)
+                                results.append(result)
+                                write(dest / "summary.json", results)
+                        return int(any(r["passed"] != r["groups"] for r in results))
                     warm = await stage(client, db, "warmup", 1, len(cases), cases, args.timeout, dest)
                     if warm["errors"]:
                         raise RuntimeError(f"warmup failed: {warm['errors']}")
@@ -243,12 +411,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--levels", nargs="+", type=int, default=[1, 4, 8, 16, 4])
     p.add_argument("--sessions", type=int, default=60)
+    p.add_argument("--same-action", action="store_true")
+    p.add_argument("--groups", type=int, default=10)
     p.add_argument("--repeats", type=int, default=2)
     p.add_argument("--model", help="installed local Ollama model for the answer-generation node")
     p.add_argument("--ollama-port", type=int, default=11434)
     p.add_argument("--timeout", type=float, default=60)
     a = p.parse_args()
-    if not (a.repeats >= 1 and all(1 <= n <= a.sessions for n in a.levels)
+    if a.same_action and (a.groups < 1 or a.model):
+        p.error("same-action requires positive groups and the fixture model")
+    if not (a.repeats >= 1 and all(n >= 1 and (a.same_action or n <= a.sessions) for n in a.levels)
             and math.isfinite(a.timeout) and a.timeout > 0 and 1 <= a.ollama_port <= 65535):
         p.error("levels must be within 1..sessions, repeats/timeout positive and port valid")
     dest = OUTPUT / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:8])

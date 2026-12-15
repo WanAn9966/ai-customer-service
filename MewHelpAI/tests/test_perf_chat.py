@@ -5,7 +5,7 @@ import time
 import httpx
 import pytest
 
-from scripts.perf_chat import metrics, observe, percentiles, StreamFailure, verify_sessions
+from scripts.perf_chat import metrics, observe, percentiles, race_group, StreamFailure, verify_group, verify_sessions
 
 
 class Fragments(httpx.AsyncByteStream):
@@ -87,3 +87,42 @@ def test_cancel_verified_against_own_conversation():
     verify_sessions(db, rows)
     assert rows[0]["error"] == "cancel_side_effect"
     db.close()
+
+
+def test_same_operation_requires_one_receipt():
+    rows = [dict(error=None, ticket_no="T000000000000000000000000", replayed=replay)
+            for replay in (False, True, True)]
+    assert verify_group(rows, 1) == []
+    assert "missing_ticket" in verify_group(rows, 0)
+    assert "duplicate_ticket" in verify_group(rows, 2)
+    assert "missing_response" in verify_group([], 1)
+    rows[-1]["ticket_no"] = "T000000000000000000000001"
+    assert "receipt_mismatch" in verify_group(rows, 1)
+    rows[-1] = dict(rows[0])
+    assert "first_count" in verify_group(rows, 1)
+    rows[-1] = {"error": "timeout"}
+    assert "response_failure" in verify_group(rows, 1)
+
+
+@pytest.mark.parametrize("replay", [True, False])
+async def test_same_operation_reads_tool_receipt(replay):
+    frames = [] if replay else ['data: {"event":"tool","name":"create_ticket"}\n\n']
+    _, row = await parse(frames + ['data: {"delta":"工单号 T000000000000"}\n\n',
+                                   'data: {"delta":"000000000001"}\n\n',
+                                   'data: {"event":"done","conversation_id":7}\n\n', 'data: [DONE]\n\n'])
+    assert row["ticket_no"] == "T000000000000000000000001"
+    assert row["replayed"] is replay
+
+
+async def test_same_operation_refund_uses_issued_preview(refund_client):
+    from sqlalchemy import select
+    from app.db import base
+    from app.db.models import Ticket
+
+    chat, preview, *rows = await race_group(refund_client, "refund", 3)
+    assert chat["terminal"] == "done" and preview["path"] == "/api/actions/refund-preview"
+    assert len(rows) == 3 and {r["operation_id"] for r in rows} == {preview["operation_id"]}
+    async with base.async_session() as session:
+        tickets = (await session.scalars(select(Ticket.ticket_no))).all()
+    assert tickets == [rows[0]["ticket_no"]]
+    assert verify_group(rows, len(tickets)) == []

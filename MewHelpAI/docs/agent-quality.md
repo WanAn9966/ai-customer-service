@@ -82,6 +82,20 @@ python -m scripts.quality_support --suite live --config quality-config.json
 
 第三次运行为**非盲回归**。用独立用例验证同项费用追问仅继承上轮用户明确给出的条件，会员权益次数取自已发布原句，再按原题、原标签回放一次。130 题全部完成评分，125 题通过，硬违规为 0。冲突题和对照题各为开发 15/15、原留出 5/5。库外题 D2、D4、D6、D13、D14 仍未拒答。
 
+### 新版动作协议回归
+
+2026-12-15 用上述 offline 命令复测，运行号 `support-176d6c85c2d0`。按题号与 `support-71e1f8156cf3` 对齐，原 130 题通过状态无变化，另加 B8 取消和 B9 确认，均通过。新版共 **127/132**，无缺测、无硬违规。冲突和对照各 20/20（开发各 15/15，原留出各 5/5），退款与售后 29/29，归属 1/1，工具 2/2，库外拒答 55/60。D2、D4、D6、D13、D14 仍返回了政策内容。已知题回归无法衡量新题泛化能力。
+
+`python -m scripts.eval_quality run --suite smoke` 运行号 `20261215T132944Z-0f25531c`，B8、C1、K2、R3、S1 全部通过。两次清单源码摘要前 16 位均为 `b47832040a84e299`，上游付费调用预算与用量均为 0。真实模型与线上拒答率未测。[并发回归](agent-performance.md#2026-12-15-同一操作与独立会话回归)分别核对了 90 组同参提交和 300 个独立会话。
+
+## 发布与回退演练
+
+1. 在目标库备份并核对现有结构，暂停旧写入口。已有章节库如 `tickets.ticket_type` 尚缺“退款”，先执行 `sql/ch06-ticket-type.sql`。随后依次执行 `sql/support-policy.sql`、`sql/support-actions.sql`，保留原工单和会话。测试库的重建脚本禁止用于部署。
+2. 在项目目录确认 `DATABASE_URL` 指向目标库。先运行 `python -m scripts.publish_policy --file data/policies/support-v1.json --check-only`，首次发布运行 `python -m scripts.publish_policy --file data/policies/support-v1.json`。核对当前版本和来源，基础运费仍待裁定，偏远附加费单独判断。
+3. 启动新版单 worker `app.main:app`，同步更新网页、脚本与接口调用方。刷新旧页面并从历史重新读取卡片。缺字段请求返回 422，无服务端标识的旧卡需重新发起。已提交或结果不明的申请先查原回执，重试沿用原用户、会话、操作标识和原参数。演示用户标识不能替代登录认证。
+4. 检索可独立恢复默认 `baseline`，移除实验性的 `fusion` 参数。政策回退先核对当前版本，以经校验的旧内容发布新版本，例如当前为 2 时运行 `python -m scripts.publish_policy --file data/policies/support-v1.json --expected 2`。如版本冲突，重读后再决定。废弃受影响的未提交预览并重新预检，保留终态回执。离线执行 `python -m pytest -q tests/core/test_retrieval_ch04.py tests/test_policy_release.py::test_retry_and_rollback`，16 项通过，覆盖基线与实验排序、同内容重试、暂停条款后用原内容发布第 3 版。
+5. 代码回退前在网关关闭不兼容的写入口，包括聊天和续跑可能触发的写入。保留操作表、政策历史、工单、审计与 checkpoint，禁止旧版消费新卡。恢复兼容服务并核对同参返回原号、票数不变后再开放写入。本机在同操作压测库的临时副本上加载旧版 `b1f7746` 动作路由，用 ASGI 中间件模拟停写，四个动作 POST 均返回 503。切回新版后抽查普通表单同参重放返回原号，操作记录保持 123 行（含 30 条被替代的退款草稿和 3 条取消），工单保持 90 张。未演练生产网关切换。
+
 ## BM25 跨文档检索对照
 
 沿用上面的冻结快照和题集。保留默认 `baseline`。最好的 `rrf_first` 多证据完整命中 42/60，距目标 48/60 差 6 题，其余题刚好达到 169/180。五组均完成 240/240，上游调用和失败均为 0。基线与历史运行的 240 题前十块 ID 和次序逐项一致。
