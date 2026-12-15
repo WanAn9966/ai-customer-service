@@ -13,6 +13,10 @@ _RETURN_FEE = r"退[回货换]|寄回|寄返|回寄|退件|换货|往返|退寄"
 _OUTBOUND = r"发货|下单|寄出|包邮|基础|免邮|偏远"
 _CLAUSES = re.compile(rf"[，,。！？!?；;]|以及|另外|还有|[和与跟、及](?={_OUTBOUND}|{_RETURN_FEE})")
 _FOLLOWUP = r"那[项笔个些么]|这[项笔]|多少[钱元]|具体多少|收多少|怎么算|能抵|抵完|还要付|也一样|呢[？?]?$"
+_AMOUNT_QUERY = re.compile(
+    rf"(?:{_FEE}|请问|到底|具体|门槛|金额|费用|怎么|多少|"
+    r"[那这么一笔项个的呢啊还是要得再另加收付交钱元算几块，,？?。\s])+"
+)
 # Milvus 旧行只保留标题路径。即使没有来源和版本，受管小节也不能回流为普通知识。
 _GOVERNED_SECTIONS = {
     "退货退款政策", "适用范围", "退款时效", "换货运费", "退换货运费承担", "质量问题与保修",
@@ -68,31 +72,46 @@ def topics(raw: str, resolved: str) -> set[str]:
     return keys
 
 
-def policy_input(raw: str, resolved: str, history: str = "") -> dict:
-    keys = topics(raw, resolved)
-    if not keys and re.search(_FOLLOWUP, raw) and not re.search(r"型号|商品|尺寸|价格|[A-Za-z]-", raw):
-        # 一次答复可能分行解释多项费用，末行不一定是用户所问的那一项。
-        previous = history.rsplit("用户:", 1)[-1]
-        question, _, reply = previous.partition("客服:")
-        keys = topics(question, "") or topics(reply, "")
-        if "shipping.base" in keys and "门槛" not in raw:
-            keys.discard("shipping.threshold")
-    if not keys:
-        return {}
-    text = raw if raw == resolved else raw + "\n" + resolved
+def _facts(text: str) -> dict:
     text = re.sub(r"[ \t]", "", text)
     facts = {}
-    if "内蒙古" in text:
-        # 改写不能代替用户确认，尤其不能把“属于偏远吗”改写成已确认的地址。
-        for part in re.split(r"[，,。；;]", re.sub(r"\s", "", raw)):
+    for part in re.split(r"[，,。；;\n]", text):
+        if re.search(r"不确定|不清楚|不知道|是否|可能|未确认|不属|不是|非偏远|不算偏远", part):
+            continue
+        if "内蒙古" in text:
             if (re.search(r"(?:已划为|确定是|确认是|属于)偏远(?:地区)?(?=的地址|的区域|$)", part)
-                    and not re.search(r"不|未|没|是否|可能|如果|疑问", part)):
+                    and not re.search(r"不|未|没|如果|疑问", part)):
                 facts["remote"] = True
-    elif re.search(r"新疆|西藏|已划为偏远|属于偏远|偏远地区(?!吗)", text):
-        facts["remote"] = True
+        elif re.search(r"新疆|西藏|已划为偏远|属于偏远|偏远地区(?!吗)", part):
+            facts["remote"] = True
     amounts = re.search(r"(\d+(?:\.\d+)?)元.*?(?:券后|优惠后|折后|实付|减后|付了)\D*?(\d+(?:\.\d+)?)元", text)
     if amounts:
         facts.update(order_amount=float(amounts[1]), paid_amount=float(amounts[2]))
+    return facts
+
+
+def policy_input(raw: str, resolved: str, history: str = "") -> dict:
+    keys = topics(raw, resolved)
+    # 对话中消解结果和客服原话只提示主题，不能替用户确认地址或金额。
+    facts = _facts(raw if history or raw == resolved or topics(raw, "") else raw + "\n" + resolved)
+    if history and re.search(_FOLLOWUP, raw) and not re.search(r"型号|商品|尺寸|价格|[A-Za-z]-", raw):
+        turns = re.split(r"(?m)^用户:", history)
+        question, _, reply = turns[-1].partition("客服:")
+        prior = topics(question, "")
+        if not keys:
+            keys = prior or topics(reply, "")
+            if "shipping.base" in keys and "门槛" not in raw:
+                keys.discard("shipping.threshold")
+        # 仅在同项费用的纯金额追问中沿用上轮明示条件。新地址或新条件须按本轮重判。
+        if len(turns) > 1 and _AMOUNT_QUERY.fullmatch(raw):
+            shared = keys & prior
+            previous = _facts(question)
+            if "shipping.remote" in shared and "remote" in previous:
+                facts["remote"] = previous["remote"]
+            if "shipping.threshold" in shared and "order_amount" in previous:
+                facts.update(order_amount=previous["order_amount"], paid_amount=previous["paid_amount"])
+    if not keys:
+        return {}
     return {"policy_keys": sorted(keys), "policy_facts": facts}
 
 
@@ -145,6 +164,10 @@ def render_policy(snapshot: PolicySnapshot, keys: set[str], facts: dict, at: dat
             "shipping.remote": f"偏远地区另收 {value} 元附加运费，不参与包邮。",
             "returns.review": "退货商品经平台核验通过后，退款原路退回。具体到账时间取决于支付渠道。",
         }.get(key, ruling.refs[0]["quote"])
+        if key == "shipping.member":
+            for part in re.split(r"[;；。]", ruling.refs[0]["quote"]):
+                if "次" in part:
+                    claim += part + "。"
         lines.append(f"{claim} {refs}")
     trace["citations"] = [c["id"] for c in citations]
     return {"answer": "\n".join(lines), "citations": citations, "trace": {"policy": trace}}

@@ -1,4 +1,5 @@
 """走真实图和 HTTP 边界，只有上游和持久库隔离。"""
+import hashlib
 import json
 import re
 from contextlib import ExitStack
@@ -16,6 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.db import base, policies, repository
 from app.graph import nodes, runtime
+from app.graph.policy_answer import policy_input
 from app.main import app
 from app.tools.builtin.faq import query_faq
 from scripts.quality_replay import parse_sse
@@ -104,6 +106,58 @@ async def test_amount_followup_uses_user_question_across_multiline_reply(client)
     frames, _ = await chat(client, "那项具体多少钱？", done["conversation_id"])
     visible = "".join(f["delta"] for f in frames if "delta" in f)
     assert "无法确认基础运费" in visible and "99 元" not in visible
+
+
+@pytest.mark.parametrize("query", ["那笔具体要收多少元？", "附加费是多少钱？", "还得再付多少钱？"])
+async def test_amount_followup_keeps_explicit_destination(client, query):
+    _, done = await chat(client, "货要发到西藏，是否另收附加费？")
+    frames, _ = await chat(client, query, done["conversation_id"])
+    visible = "".join(f["delta"] for f in frames if "delta" in f)
+    assert "12 元" in visible
+    assert [c["key"] for f in frames if f.get("event") == "citations"
+            for c in f["items"]] == ["shipping.remote"]
+
+
+@pytest.mark.parametrize(("prior", "query", "rewrite"), [
+    ("西藏附加费怎么算", "改寄上海呢？", "西藏附加费多少钱"),
+    ("西藏附加费怎么算", "不确定是否属于偏远地区，那笔多少钱？", ""),
+    ("不确定是不是寄到西藏，附加费怎么算", "那笔具体多少？", ""),
+    ("附加费怎么算", "那笔具体多少？", "西藏附加费多少钱"),
+    ("西藏附加费怎么算", "寄回运费怎么算？", ""),
+])
+def test_followup_does_not_assume_destination(prior, query, rewrite):
+    history = f"用户:{prior}\n客服:西藏是偏远地区。"
+    assert "remote" not in policy_input(query, rewrite, history)["policy_facts"]
+
+
+def test_changed_address_can_explicitly_confirm_remote():
+    history = "用户:寄到上海有附加费吗？\n客服:请确认收货地点。"
+    data = policy_input("现在改到内蒙古，确认是偏远地区，附加费多少？", "", history)
+    assert data["policy_facts"] == {"remote": True}
+
+
+async def test_threshold_followup_keeps_user_amounts(client):
+    _, done = await chat(client, "账单105元，券后88元，可以包邮吗？")
+    frames, _ = await chat(client, "那门槛具体多少元？", done["conversation_id"])
+    visible = "".join(f["delta"] for f in frames if "delta" in f)
+    assert "无法确认是否包邮" in visible and "99 元" not in visible
+
+
+@pytest.mark.parametrize("benefit", ["金卡每季享 8 次免邮，银卡每季享 4 次免邮", ""])
+async def test_member_frequency_comes_from_published_excerpt(client, tmp_path, monkeypatch, benefit):
+    async with base.async_session() as session:
+        clause = next(c for c in (await policies.current(session)).clauses if c["key"] == "shipping.member")
+    quote = (benefit + "；" if benefit else "") + "会员权益抵扣基础运费，不与偏远地区附加运费冲抵。"
+    source = f"## {clause['section']}\n{quote}\n"
+    (tmp_path / clause["source"]).write_text(source, encoding="utf-8")
+    monkeypatch.setattr(policies, "KB_DIR", tmp_path)
+    clause.update(quote=quote, sha256=hashlib.sha256(source.encode()).hexdigest())
+    await policies.publish({"clauses": [clause]}, 1)
+    result = await query_faq.ainvoke({"keyword": "会员免邮可以用几次？"})
+    assert benefit in result["evidence"] if benefit else "次" not in result["evidence"]
+    assert "基础运费" in result["evidence"] and "偏远" in result["evidence"]
+    assert "[1]" in result["evidence"] and result["citations"][0]["answer"] == quote
+    assert result["citations"][0]["version"] == 2
 
 
 async def test_summary_only_followup(client):
