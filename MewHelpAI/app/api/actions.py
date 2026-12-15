@@ -10,13 +10,16 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.db import repository
+from app.db import operations, repository
+from app.graph.refund import message
 from app.graph import runtime
 from app.schemas.actions import (
     CreateRefundRequest,
     CreateRefundResponse,
     CreateTicketRequest,
     CreateTicketResponse,
+    RefundPreviewRequest,
+    RefundPreviewResponse,
     ResumeRequest,
 )
 
@@ -40,16 +43,28 @@ async def create_ticket_action(req: CreateTicketRequest) -> CreateTicketResponse
     return CreateTicketResponse(ticket_no=ticket_no)
 
 
-@router.post("/api/actions/create-refund", response_model=CreateRefundResponse)
-async def create_refund_action(req: CreateRefundRequest) -> CreateRefundResponse:
-    """退款表单提交:写 tickets(ticket_type='退款'),描述带订单号 + 固定类目原因。复用 ch02 工单能力。"""
-    desc = f"退款申请 订单号={req.order_id} 原因={req.reason}"
+async def _refund_result(action):
     try:
-        ticket_no = await repository.create_ticket(req.conversation_id, desc, "退款")
+        return await action
+    except operations.OperationNotFound:
+        raise HTTPException(404, "未找到对应的申请")
+    except operations.OperationConflict:
+        raise HTTPException(409, "申请已变更或失效，请重新预检")
     except SQLAlchemyError:
-        logger.exception("退款单创建失败 conv=%s", req.conversation_id)
-        raise HTTPException(status_code=503, detail="退款系统暂时不可用,请稍后重试")
-    return CreateRefundResponse(ticket_no=ticket_no)
+        logger.exception("退款服务不可用")
+        raise HTTPException(503, "暂时无法核实申请状态，请沿用原申请重试")
+
+
+@router.post("/api/actions/refund-preview", response_model=RefundPreviewResponse)
+async def preview_refund(req: RefundPreviewRequest) -> RefundPreviewResponse:
+    decision, snapshot, at, scope, revision, operation_id = await _refund_result(operations.preview(req))
+    return RefundPreviewResponse(**vars(decision), message=message(decision, snapshot, at, scope),
+                                 revision=revision, operation_id=operation_id)
+
+
+@router.post("/api/actions/create-refund", response_model=CreateRefundResponse)
+async def submit_refund_request(req: CreateRefundRequest) -> CreateRefundResponse:
+    return CreateRefundResponse(**await _refund_result(operations.accept_refund(req)))
 
 
 @router.post("/api/actions/resume")

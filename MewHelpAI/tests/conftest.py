@@ -21,6 +21,8 @@ _DDL_FILES = [
     # 挖知识加人工闸:给 qa_extraction_staging 的 status 补 approved/rejected 两个终态
     pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch03-staging-review.sql",
     pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch04-ddl.sql",
+    pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch06-ticket-type.sql",
+    pathlib.Path(__file__).resolve().parent.parent / "sql" / "support-actions.sql",
     pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch07-ddl.sql",
     # 分层上下文:conversations 加层1 锚点 + 分段摘要表
     pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch07-layers.sql",
@@ -33,7 +35,7 @@ _DDL_FILES = [
 # ch09:low_confidence_questions 有 FK 指向 review_queue,排它前面
 # ch10:topic_classifications 有 FK 指向 low_confidence_questions,必须排它前面先删
 _TABLES = ["faith_cases", "topic_classifications", "low_confidence_questions", "review_queue", "eval_runs",
-           "policy_head", "policy_releases",
+           "support_operations", "policy_head", "policy_releases",
            "conversation_summaries",
            "messages", "tickets", "tool_audit_logs", "conversations", "faq",
            "qa_extraction_staging", "knowledge_chunks"]
@@ -157,3 +159,48 @@ def client():
     test_app = FastAPI()
     test_app.include_router(actions_router)
     return TestClient(test_app)
+
+
+@pytest_asyncio.fixture
+async def refund_client(tmp_path, monkeypatch):
+    import json
+    from contextlib import ExitStack
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from langgraph.checkpoint.memory import InMemorySaver
+    from sqlalchemy import BigInteger
+    from sqlalchemy.ext.compiler import compiles
+
+    from app.db import base
+    from app.graph import nodes, runtime
+    from app.main import app
+    from app.tools import business
+    from scripts.quality_smoke import install, seed_policy
+
+    @compiles(BigInteger, "sqlite")
+    def bigint(element, compiler, **kw):
+        return "INTEGER"
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/refund.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(base.Base.metadata.create_all)
+    monkeypatch.setattr(base, "async_session", async_sessionmaker(engine, expire_on_commit=False))
+    await seed_policy()
+    monkeypatch.setattr(runtime, "_graph", runtime.build_graph(InMemorySaver()))
+    monkeypatch.setattr(runtime.summarizer, "maybe_schedule_summary", AsyncMock())
+    orders = json.loads(pathlib.Path("tests/data/refund_orders_v1.json").read_text("utf-8"))
+    snapshot = business.order_snapshot
+    monkeypatch.setattr(business, "DEMO_ORDER_IDS", (*business.DEMO_ORDER_IDS, *orders))
+    monkeypatch.setattr(business, "order_snapshot", lambda oid: orders[oid] if oid in orders else snapshot(oid))
+    with ExitStack() as stack:
+        install(stack)
+        monkeypatch.setattr(nodes.intent_mod, "classify", AsyncMock(
+            return_value={"intent": "退款退货", "confidence": 1.0}))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            client.now = datetime.fromisoformat("2026-12-17T10:00:00+08:00")
+            monkeypatch.setattr("app.db.operations.now", lambda: client.now)
+            client.orders = orders
+            yield client
+    await engine.dispose()

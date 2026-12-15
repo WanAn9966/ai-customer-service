@@ -6,6 +6,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.graph import nodes
 from app.graph.policy_answer import policy_answer
+from app.graph.refund import refund_decision
 from app.graph.routing import confidence_gate, should_continue
 from app.graph.state import ConversationState
 
@@ -25,6 +26,7 @@ def _builder() -> StateGraph:
     b.add_node("fetch_order", nodes.fetch_order)
     b.add_node("retrieve_policy", nodes.retrieve_policy)
     b.add_node("policy_answer", policy_answer)
+    b.add_node("refund_decision", refund_decision)
     b.add_node("log", nodes.log_node)
 
     # 骨架:消解 → 意图 → 分流
@@ -35,11 +37,15 @@ def _builder() -> StateGraph:
         "fallback_script": "script_reply",
         "knowledge": "retrieve_knowledge",
         "refund_flow": "fetch_order",
+        "after_sales": "fetch_order",
         "business": "main_agent",
     })
     # 选单后按当前发布版提供政策
     b.add_edge("fetch_order", "retrieve_policy")
-    b.add_edge("retrieve_policy", "policy_answer")
+    b.add_conditional_edges("retrieve_policy",
+                            lambda s: "policy_answer" if s["route"] == "after_sales" else "refund_decision",
+                            ["policy_answer", "refund_decision"])
+    b.add_edge("refund_decision", "log")
     b.add_edge("policy_answer", "log")
     # 知识路:检索 → 生成前证据闸
     b.add_conditional_edges("retrieve_knowledge",
@@ -55,7 +61,9 @@ def _builder() -> StateGraph:
         "continue": "agent_tools",
         "stop": "log",
     })
-    b.add_edge("agent_tools", "main_agent")
+    b.add_conditional_edges("agent_tools",
+                            lambda s: "fetch_order" if s["route"] == "refund_flow" else "main_agent",
+                            ["fetch_order", "main_agent"])
     # 确定性出口 → 日志 → END
     b.add_edge("complaint_reply", "log")
     b.add_edge("script_reply", "log")

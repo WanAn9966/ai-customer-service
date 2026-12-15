@@ -110,8 +110,10 @@ async def test_agent_tools_still_intercepts_submit_refund(monkeypatch, builtin_o
     mine = nodes.business.list_user_orders(uid)[0]["order_id"]   # 得是他自己的单才拦成表单
     ai = AIMessage("", tool_calls=[{"name": "submit_refund",
                     "args": {"order_id": mine}, "id": "t8"}])
-    out = await nodes.agent_tools({"messages": [ai], "conversation_id": 5, "user_id": uid})
-    assert out["suggested_actions"][0]["type"] == "refund_form"
+    out = await nodes.agent_tools({"messages": [HumanMessage("订单1001要退款"), ai],
+                                   "conversation_id": 5, "user_id": uid})
+    assert out["route"] == "refund_flow" and out["order_id"] == mine
+    assert not out.get("suggested_actions")
     assert out["messages"][0].tool_call_id == "t8"
 
 

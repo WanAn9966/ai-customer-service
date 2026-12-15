@@ -23,9 +23,9 @@ logger = logging.getLogger(__name__)
 # 会流式吐答复 token 的节点(其余节点的模型调用 token 不进 delta)
 ANSWER_NODES = {"main_agent"}
 # 确定性节点把答复写在 state['answer'],整块作为 delta 吐出
-DETERMINISTIC_ANSWER_NODES = {"script_reply", "complaint_reply", "fallback_reply", "policy_answer"}
+DETERMINISTIC_ANSWER_NODES = {"script_reply", "complaint_reply", "fallback_reply", "policy_answer", "refund_decision"}
 # 只放行商品证据与发布版政策原句
-CITATION_NODES = {"retrieve_knowledge", "policy_answer"}
+CITATION_NODES = {"retrieve_knowledge", "policy_answer", "refund_decision"}
 
 _graph = None
 _cm = None  # AsyncSqliteSaver context manager,持有以免被 GC
@@ -95,7 +95,7 @@ async def _ensure_conversation(user_id: str,
     if conversation_id is None:
         return await repository.create_conversation(user_id), "", 0, 0
     conv = await repository.get_conversation(conversation_id)
-    if conv is None:
+    if conv is None or conv.user_id != user_id:
         raise ConversationNotFound(conversation_id)
     return (conversation_id, conv.summary or "",
             conv.summary_upto_msg_id or 0, conv.layer1_from_msg_id or 0)
@@ -108,7 +108,7 @@ def _graph_input(user_id: str, message: str, cid: int, msg_id: int,
     # messages 有 add_messages reducer(追加=跨轮历史),不清;steps/tokens_used 是本轮预算。
     # ch07:用户消息带 db-{msg_id} 锚点(滑窗与摘要边界对齐);summary 两字段每轮从库刷新。
     return {"messages": [HumanMessage(message, id=f"db-{msg_id}")], "user_id": user_id,
-            "conversation_id": cid, "steps": 0, "tokens_used": 0,
+            "conversation_id": cid, "source_message_id": msg_id, "steps": 0, "tokens_used": 0,
             "answer": "", "suggested_actions": [], "evidence": "",
             "evidence_strong": False, "citations": [],
             "evidence_confidence": 0.0, "fallback_source": "", "retrieved_snapshot": [],

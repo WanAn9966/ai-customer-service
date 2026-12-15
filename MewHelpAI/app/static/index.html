@@ -375,6 +375,19 @@
     .modal-actions .submit:hover:not(:disabled) { background: #ff6a45; }
     .modal-actions button:active:not(:disabled) { transform: translate(3px, 3px); box-shadow: none; }
     .modal-actions .submit:disabled { background: #e8dcc8; color: var(--muted); cursor: not-allowed; }
+    #refundMask .ticket-modal { max-height: 90dvh; overflow: auto; }
+    #refundMask .modal-actions { flex-wrap: wrap; }
+    #refundMask :is(select,input,textarea,button), .refund-action { min-height: 44px; }
+    #refundMask :is(select,input,textarea) { font-size: 16px; }
+    #refundMask .ticket-field label { font-size: 14px; }
+    #refundResult { line-height: 1.6; font-size: 14px; }
+    @media (prefers-reduced-motion: no-preference) {
+      #refundMask { display: flex; opacity: 0; visibility: hidden; transition: opacity 160ms; }
+      #refundMask.open { visibility: visible; opacity: 1; }
+      #refundMask.open .ticket-modal, #refundMask .ticket-field, .refund-action { animation: pop 160ms; }
+      #refundMask button, .refund-action { transition: transform 120ms; }
+      #refundMask button:active:not(:disabled), .refund-action:active { transform: scale(.97); }
+    }
     /* ch06:退款表单只读订单号输入框 */
     .ticket-field input {
       width: 100%; font-family: inherit; font-size: 13px; color: var(--muted);
@@ -516,8 +529,8 @@
 
   <div class="modal-mask" id="refundMask">
     <div class="ticket-modal" role="dialog" aria-modal="true" aria-labelledby="refundTitle">
-      <h3 id="refundTitle">提交退款工单</h3>
-      <p class="sub">确认订单与退款原因后提交,小喵会为您登记退款申请</p>
+      <h3 id="refundTitle">核对退款申请</h3>
+      <p class="sub">补充信息仅用于此次申请，最终处理仍待核验</p>
       <div class="ticket-field">
         <label for="refundOrder">订单号</label>
         <input id="refundOrder" type="text" readonly />
@@ -533,10 +546,12 @@
           <option value="其他">其他</option>
         </select>
       </div>
-      <div class="ticket-err" id="refundErr"></div>
+      <div id="refundFields"></div>
+      <p id="refundResult" role="status"></p>
+      <div class="ticket-err" id="refundErr" role="alert"></div>
       <div class="modal-actions">
         <button type="button" class="cancel" id="refundCancel">取消</button>
-        <button type="button" class="submit" id="refundSubmit">提交退款</button>
+        <button type="button" class="submit" id="refundSubmit" disabled>补充信息</button>
       </div>
     </div>
   </div>
@@ -862,10 +877,12 @@
           btn.textContent = "建工单";
           // 点「建工单」不再直接建单,而是弹出工单表单让用户选类别+填描述再提交
           btn.addEventListener("click", () => openTicketModal(btn));
-        } else if (a.type === "refund_form") {
-          btn.textContent = "提交退款工单";
-          // ch06:能退时 Agent 调 submit_refund 被拦成此动作,点开退款表单(订单号只读+原因下拉)
-          btn.addEventListener("click", () => openRefundModal(btn, a.draft || {}));
+        } else if (a.type === "refund_form" || a.type === "request_info") {
+          btn.classList.add("refund-action");
+          btn.textContent = a.type === "request_info" ? "补充信息" :
+            a.decision === "MANUAL_REVIEW" ? "提交人工核验" : "提交退款申请";
+          if (!a.draft?.source_message_id) btn.disabled = true;
+          else btn.addEventListener("click", () => openRefundModal(btn, a.draft));
         }
         bar.appendChild(btn);
       }
@@ -945,52 +962,135 @@
     const refundErr = document.getElementById("refundErr");
     const refundSubmit = document.getElementById("refundSubmit");
     const refundCancel = document.getElementById("refundCancel");
-    let refundTriggerBtn = null;
+    const refundFields = document.getElementById("refundFields");
+    const refundResult = document.getElementById("refundResult");
+    const refundLabels = {
+      intact: "商品是否完好", resalable: "是否不影响二次销售", opened: "是否已拆封",
+      damaged: "是否运输破损", detail: "请说明具体原因", manual_requested: "是否申请人工核验"
+    };
+    let refund = null;
 
-    function openRefundModal(triggerBtn, draft) {
-      refundTriggerBtn = triggerBtn;
-      refundOrder.value = (draft && draft.order_id) || "";
-      refundReason.value = "";
-      refundErr.textContent = "";
-      refundSubmit.disabled = false;
-      refundSubmit.textContent = "提交退款";
-      refundMask.classList.add("open");
+    function addRefundField(key, value) {
+      if (key === "reason" || document.getElementById("refund-" + key)) return;
+      const field = document.createElement("div");
+      field.className = "ticket-field";
+      const label = document.createElement("label");
+      const control = document.createElement(key === "detail" ? "textarea" : "select");
+      control.id = label.htmlFor = "refund-" + key;
+      label.textContent = refundLabels[key];
+      if (key === "detail") control.maxLength = 500;
+      else control.append(new Option("请选择", ""), new Option("是", "true"), new Option("否", "false"));
+      if (value != null) control.value = String(value);
+      control.addEventListener("input", () => {
+        const declared = refund.draft.declared;
+        if (!control.value) delete declared[key];
+        else declared[key] = key === "detail" ? control.value : control.value === "true";
+        if (key === "detail") {
+          delete declared.manual_requested;
+          document.getElementById("refund-manual_requested")?.parentElement.remove();
+        }
+        checkRefund();
+      });
+      field.append(label, control);
+      refundFields.appendChild(field);
     }
-    function closeRefundModal() { refundMask.classList.remove("open"); refundTriggerBtn = null; }
+    function openRefundModal(trigger, draft) {
+      if (draft.user_id !== getUserId() || draft.conversation_id !== getConversationId()) return;
+      refund = { trigger, draft, pending: false, confirmation: null };
+      refundOrder.value = draft.order_id;
+      if (draft.reason === null) refundReason.selectedIndex = 0;
+      else refundReason.value = draft.reason;
+      refundFields.replaceChildren();
+      for (const [key, value] of Object.entries(draft.declared)) addRefundField(key, value);
+      refundMask.classList.add("open");
+      refundReason.focus();
+      checkRefund();
+    }
+    function closeRefundModal() {
+      if (!refund || refund.pending) return;
+      refundMask.classList.remove("open");
+      refund.trigger.focus();
+      refund = null;
+    }
     refundCancel.addEventListener("click", closeRefundModal);
     refundMask.addEventListener("click", (e) => { if (e.target === refundMask) closeRefundModal(); });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && refundMask.classList.contains("open")) closeRefundModal();
+      if (e.key === "Escape") closeRefundModal();
     });
-    refundSubmit.addEventListener("click", async () => {
-      const reason = refundReason.value;
-      if (!reason) { refundErr.textContent = "请选择退款原因"; return; }
+    refundReason.addEventListener("change", () => {
+      refund.draft.reason = refundReason.value;
+      refund.draft.declared = {};
+      refundFields.replaceChildren();
+      checkRefund();
+    });
+
+    function checkRefund() {
+      refund.confirmation = null;
       refundErr.textContent = "";
+      refundResult.textContent = "正在核对申请…";
       refundSubmit.disabled = true;
-      refundSubmit.textContent = "提交中…";
+      refundSubmit.textContent = "补充信息";
+      if (refundReason.value === "质量问题") addRefundField("damaged");
+      if (refund.pending) refund.changed = true;
+      else sendRefund();
+    }
+    async function sendRefund() {
+      const { draft, confirmation } = refund;
+      if (refund.pending || draft.conversation_id !== getConversationId() || draft.user_id !== getUserId()) return;
+      refund.pending = true;
+      refundCancel.disabled = refundSubmit.disabled = true;
+      if (confirmation) {
+        refundSubmit.textContent = "提交中…";
+        for (const el of refundMask.querySelectorAll("select,textarea")) el.disabled = true;
+      }
       try {
-        const resp = await fetch("/api/actions/create-refund", {
+        const resp = await fetch(confirmation ? "/api/actions/create-refund" : "/api/actions/refund-preview", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversation_id: getConversationId(),
-            order_id: refundOrder.value, reason }),
+          body: JSON.stringify(confirmation || draft),
         });
         const data = await resp.json();
-        if (resp.ok) {
-          if (refundTriggerBtn) refundTriggerBtn.disabled = true;
-          closeRefundModal();
-          addRow("bot").textContent = "退款申请已提交:" + data.ticket_no;
-          messagesEl.scrollTop = messagesEl.scrollHeight;
-        } else {
-          refundErr.textContent = "退款提交失败,请稍后重试";
-          refundSubmit.disabled = false;
-          refundSubmit.textContent = "提交退款";
+        if (!resp.ok) {
+          if (resp.status === 409) refund.confirmation = null;
+          throw new Error(typeof data.detail === "string" ? data.detail : "请核对申请信息");
         }
-      } catch (e) {
-        refundErr.textContent = "退款提交失败,请稍后重试";
+        if (confirmation) {
+          refund.trigger.disabled = true;
+          refund.pending = false;
+          closeRefundModal();
+          if (getConversationId() === draft.conversation_id && getUserId() === draft.user_id) {
+            addRow("bot").textContent = data.status + " " + data.ticket_no;
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          }
+          return;
+        }
+        draft.revision = data.revision;
+        if (refund.changed) return;
+        refundResult.textContent = data.message;
+        for (const key of data.missing) addRefundField(key);
+        if (data.action === "none" || data.action === "contact_support") refundSubmit.textContent = "暂不可提交";
+        if (data.operation_id) {
+          refund.confirmation = { ...draft, operation_id: data.operation_id, confirmed: true };
+          refundSubmit.textContent = data.decision === "MANUAL_REVIEW" ? "提交人工核验" : "提交退款申请";
+          refundSubmit.disabled = false;
+        }
+      } catch (error) {
+        refundResult.textContent = "";
+        refundErr.textContent = error.message;
+        refundSubmit.textContent = refund.confirmation ? "重试原申请" : "重新预检";
         refundSubmit.disabled = false;
-        refundSubmit.textContent = "提交退款";
+      } finally {
+        refundCancel.disabled = false;
+        for (const el of refundMask.querySelectorAll("select,textarea")) el.disabled = false;
+        if (refund) {
+          refund.pending = false;
+          if (refund.changed) {
+            refund.changed = false;
+            checkRefund();
+          }
+        }
       }
-    });
+    }
+    refundSubmit.addEventListener("click", () => refund.confirmation ? sendRefund() : checkRefund());
 
     // ---------- ch06:订单选择器卡片(interrupt 缺订单号 → 聊天流点选 → resume 续跑)----------
     // onPick 决定点完卡片干什么:ch06 是 resume 把图续跑下去;ch08 归属校验拒绝之后

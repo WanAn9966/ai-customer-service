@@ -26,6 +26,7 @@ class ConversationState(TypedDict, total=False):
     layer1_from_msg_id: int   # 层1(原文)起点,此 id 之前渲染成半压形态
     user_id: str
     conversation_id: int
+    source_message_id: int
     intent: str            # 九类之一(ch08 增「人工」)
     resolved_query: str    # 指代消解+改写后的完整问句(下游检索/判意图都用它)
     intent_confidence: float  # 意图 JSON 的 confidence(0-1)

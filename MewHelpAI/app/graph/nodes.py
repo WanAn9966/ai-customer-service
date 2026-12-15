@@ -19,7 +19,7 @@ from app.core.llm import get_chat_model
 from app.core.observability import tag_intent
 from app.core.prompts import (
     AGENT_SYSTEM, COMPLAINT_REPLY_TEXT, FALLBACK_REPLY_TEXT,
-    REFUND_JUDGE_HINT, SCRIPT_REPLY_CHITCHAT, SCRIPT_REPLY_OTHER,
+    SCRIPT_REPLY_CHITCHAT, SCRIPT_REPLY_OTHER,
 )
 from app.db import repository
 from app.graph.policy_answer import ordinary_hits, policy_input
@@ -74,8 +74,8 @@ async def fetch_order(state) -> dict:
     归属校验放在这里而不是只放在工具里:退款子流程是确定性节点,不经 agent_tools,
     工具那道校验够不着。用户随口报的号、resume 端点回传的号,都得过同一道判断。"""
     uid = state.get("user_id", "")
-    oid = state.get("order_id") or _extract_order_id(
-        state.get("resolved_query") or _user_text(state))
+    oid = state.get("order_id") or _extract_order_id(_user_text(state)) or _extract_order_id(
+        state.get("resolved_query"))
     while not business.owns_order(uid, str(oid or "")):
         orders = business.list_user_orders(uid)                        # 只读,可安全重跑
         oid = interrupt({"type": "select_order", "orders": orders})    # resume 回填订单号
@@ -96,7 +96,10 @@ async def retrieve_policy(state) -> dict:
         ids.update(h["id"] for h in hits)
     inputs = policy_input(raw, query)
     keys = set(inputs.get("policy_keys", []))
-    keys.update(("returns.window", "returns.exclusions"))
+    if state.get("route") == "after_sales":
+        keys = set(state["policy_keys"])
+    else:
+        keys.update(("returns.window", "returns.exclusions"))
     return {"policy_keys": sorted(keys), "policy_facts": inputs.get("policy_facts", {}),
             "trace": {"retrieve_policy": {"queries": queries, "hits": len(ids)}}}
 
@@ -167,8 +170,16 @@ async def classify_intent(state) -> dict:
     route = INTENT_TO_ROUTE.get(intent, "business")
     raw = _user_text(state)
     inputs = {} if intent in ("投诉", "人工") else policy_input(raw, query, history)
-    action = re.search(r"我要退|我想退|申请退|办理退|提交退|订单号|订单\s*\d{4,}", raw + " " + query)
-    if inputs and not (route == "refund_flow" and action):
+    order_id = _extract_order_id(raw) or _extract_order_id(query)
+    service = re.search(r"(?<!退)换货|换新|保修|维修|质保", raw)
+    consultation = re.search(r"到账|运费|邮费|政策|规则|(?:如何|怎么|怎样)申请退", raw)
+    action = re.search(r"我要退|我想退|申请退|办理退|提交退|帮我退|这单|这个能退", raw)
+    if service and intent not in ("投诉", "人工"):
+        key = "returns.exchange" if service[0] in ("换货", "换新") else "returns.warranty"
+        inputs["policy_keys"] = sorted({key, *inputs.get("policy_keys", [])})
+        inputs.setdefault("policy_facts", {})
+        route = "after_sales" if order_id else "knowledge"
+    elif inputs and (consultation or route != "refund_flow" or not (action or order_id)):
         route = "knowledge"
     tag_intent(intent, conf)   # ch09:意图进当前 trace 的 metadata+tag,Cost Control 按意图分堆
     return {**inputs, "intent": intent, "intent_confidence": conf, "route": route,
@@ -251,20 +262,13 @@ _KNOWLEDGE_EVIDENCE_HINT = (
 
 
 def _turn_context(state) -> str:
-    """本轮才有的材料:检索证据 + 退款路的订单数据。没有就返回空串。
-
-    顺序不能反:REFUND_JUDGE_HINT 的措辞是「下面给出该订单数据与检索到的退换货政策证据」,
-    它假设证据已在前文给过。"""
     parts = []
     ss = memory.summary_system(state.get("summary"))
     if ss is not None:
         parts.append("\n\n" + ss.content)     # 摘要排最前:它讲的是更早发生的事
     if state.get("evidence"):
         parts.append(_KNOWLEDGE_EVIDENCE_HINT + state["evidence"])
-    if state.get("route") == "refund_flow":
-        parts.append(REFUND_JUDGE_HINT + json.dumps(state.get("order_data", {}), ensure_ascii=False))
-    return "".join(parts)     # 三段文本逐字沿用原来的常量,一个字都不改:这次只挪位置,
-                              # 措辞一起动的话出了问题分不清是缓存改动还是提示词改动
+    return "".join(parts)
 
 
 TURN_CTX_ID = "turn-ctx"   # 哨兵:日志里据此把注入块跟真实用户消息分开。只能用 id 不能用 name
@@ -362,10 +366,25 @@ async def agent_tools(state) -> dict:
     """ReAct 行动步(ch08):一切工具经统一执行引擎。create_ticket(唯一写操作)走确认流——
     参数齐则节点顶部 interrupt 推工单预览(interrupt 前只做纯计算,resume 重跑安全,照 fetch_order
     范式);参数缺则交引擎按「校验拦下」回灌,模型自然向用户追问,不弹卡。
-    submit_refund 仍拦成前端退款表单(ch06 语义不变)。"""
+    退款工具仅能提议核验当前订单。"""
     last = state["messages"][-1]
     cid = state.get("conversation_id", 0)
     uid = state.get("user_id", "")
+    refund = next((tc for tc in last.tool_calls if tc["name"] == "submit_refund"), None)
+    if refund:
+        raw = _user_text(state)
+        current = state.get("order_id") or _extract_order_id(raw)
+        valid = (current == refund["args"].get("order_id") and business.owns_order(uid, current)
+                 and re.search(r"退款|退货|能退|要退|想退", raw) and not re.search(r"换货|保修|维修|换新", raw))
+        messages = [ToolMessage(
+            content="转入退款资格核验。" if valid and tc is refund else "未执行，需先核实退款申请和订单。",
+            tool_call_id=tc["id"], name=tc["name"], status="success" if valid and tc is refund else "error")
+            for tc in last.tool_calls]
+        if valid:
+            return {"messages": messages, "route": "refund_flow", "order_id": current}
+        return {"messages": messages, "suggested_actions": [
+            {"type": "select_order", "orders": business.list_user_orders(uid)}]}
+
     specs = {s.name: s for s in await registry.get_all_specs()}   # ch08:执行侧同样现拉
 
     # 建工单确认:先纯校验(无副作用),参数齐才 interrupt;resume 回 {"confirmed": bool}
@@ -383,23 +402,7 @@ async def agent_tools(state) -> dict:
     actions = list(state.get("suggested_actions", []))
     not_owned = False        # 这一轮有没有人报了不属于自己的订单号
     for tc in last.tool_calls:
-        if tc["name"] == "submit_refund":
-            # submit_refund 在这里就被拦成前端表单、不进执行引擎,所以工具内那道归属校验
-            # 对它不生效,得在拦截之前判一次。不然退款入口就成了绕过校验的后门。
-            if not business.owns_order(uid, str(tc["args"].get("order_id") or "")):
-                not_owned = True
-                tool_msgs.append(ToolMessage(
-                    content="没有找到这位用户的这笔订单,本次不发起退款。请如实告知没查到,"
-                            "并让用户从下面列出的订单里选一笔,不要再调用任何工具。",
-                    tool_call_id=tc["id"], name="submit_refund", status="error"))
-                continue
-            actions.append({"type": "refund_form",
-                            "draft": {"order_id": tc["args"].get("order_id", ""),
-                                      "reason": tc["args"].get("reason")}})
-            tool_msgs.append(ToolMessage(
-                content="已把『提交退款工单』选项交给用户确认。请用一句话说明这一单可以退款并停止,不要再调用任何工具。",
-                tool_call_id=tc["id"], name="submit_refund"))
-        elif tc["name"] == "create_ticket" and decision is not None:
+        if tc["name"] == "create_ticket" and decision is not None:
             if tc is ticket_calls[0]:
                 # resume 值形状守卫:同一 resume 端点服务两种中断,错配(如传了 order_id 字符串)
                 # 一律按未确认处理——宁可让用户重来,不让节点炸

@@ -155,19 +155,20 @@ async def test_retrieve_policy_expands_dedups_merges(monkeypatch):
 # ---- Task 9: submit_refund 拦截 + _agent_messages refund 适配 ----
 
 @pytest.mark.asyncio
-async def test_agent_tools_intercepts_submit_refund():
+async def test_agent_tools_rejects_another_owned_order():
     uid = "u1"
     mine = nodes.business.list_user_orders(uid)[0]["order_id"]
     ai = AIMessage(content="", tool_calls=[
         {"id": "r1", "name": "submit_refund", "args": {"order_id": mine, "reason": None}}])
-    out = await nodes.agent_tools({"messages": [ai], "user_id": uid})
-    assert out["suggested_actions"] == [{"type": "refund_form", "draft": {"order_id": mine, "reason": None}}]
+    out = await nodes.agent_tools({"messages": [HumanMessage("订单2002要退款"), ai], "user_id": uid})
+    assert [a["type"] for a in out["suggested_actions"]] == ["select_order"]
+    assert out["messages"][0].status == "error"
     tm = out["messages"][0]
     assert tm.name == "submit_refund"                       # 合成 ToolMessage 促收敛
     assert "退款" in tm.content
 
 
-def test_agent_messages_injects_order_and_policy_on_refund():
+def test_agent_messages_never_delegate_refund_decisions():
     msgs = nodes._agent_messages({
         "route": "refund_flow",
         "order_data": {"order_id": "1001", "status": "已签收", "product": "猫粮 5kg"},
@@ -177,9 +178,7 @@ def test_agent_messages_injects_order_and_policy_on_refund():
     assert "7天无理由" not in msgs[0].content and "猫粮 5kg" not in msgs[0].content  # 不进 system
     ctx = msgs[-1].content                                   # 本轮材料紧跟用户那句
     assert "7天无理由" in ctx                                 # 政策证据
-    assert "猫粮 5kg" in ctx and "submit_refund" in ctx       # 订单数据 + 判定指令
-    # 顺序不能反:REFUND_JUDGE_HINT 的措辞假设证据已在前文给过
-    assert ctx.index("7天无理由") < ctx.index("submit_refund")
+    assert "猫粮 5kg" not in ctx and "submit_refund" not in ctx
 
 
 def test_agent_messages_knowledge_path_still_injects_evidence():

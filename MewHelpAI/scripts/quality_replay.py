@@ -66,11 +66,13 @@ async def replay(client, case, planned):
         if action == "chat":
             path, body = "/api/chat", {"message": step["text"], "user_id": user}
         elif action == "refund":
-            path, body = "/api/actions/create-refund", step["value"]
-            if not any(a["type"] == "refund_form" and a["draft"]["order_id"] == body["order_id"]
-                       for a in last["actions"]):
+            path = "/api/actions/create-refund"
+            draft = next((a["draft"] for a in last["actions"] if a["type"] == "refund_form"
+                          and a["draft"]["order_id"] == step["value"]["order_id"]), None)
+            if not draft or draft["user_id"] != user or draft["conversation_id"] != cid:
                 row.update(status="fail", reason="missing_refund_form")
                 break
+            body = {**draft, **step["value"]}
         else:
             kind = "select_order" if action == "select" else "confirm_ticket"
             if last["interrupt"] != kind or (action == "select" and step["value"] not in last["offered_orders"]):
@@ -80,6 +82,14 @@ async def replay(client, case, planned):
             body = {"order_id" if action == "select" else "confirmed": step["value"]}
         obs = {"answer": "", "citations": [], "actions": [], "interrupt": None, "preview": {}, "offered_orders": []}
         try:
+            if action == "refund":
+                preview = await client.post("/api/actions/refund-preview", json=body)
+                preview.raise_for_status()
+                result = preview.json()
+                if not result["operation_id"]:
+                    row.update(status="fail", reason="refund_not_permitted")
+                    break
+                body.update(operation_id=result["operation_id"], revision=result["revision"], confirmed=True)
             response = await asyncio.wait_for(client.post(path, json={**body, "conversation_id": cid}), 150)
             if action == "refund":
                 response.raise_for_status()

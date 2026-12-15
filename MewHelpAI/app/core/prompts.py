@@ -220,15 +220,6 @@ EXPAND_QUERIES_PROMPT = ChatPromptTemplate.from_messages(
     [("system", EXPAND_QUERIES_SYSTEM), ("human", "用户问题:{query}")]
 )
 
-REFUND_JUDGE_HINT = (
-    "\n\n## 退款判定任务(仅本轮)\n"
-    "下面给出该订单数据与检索到的退换货政策证据。请只判断这一单能不能退款:\n"
-    "- 能退:调用 submit_refund 工具(传该订单号),并用一句话告诉用户这一单可以退、简述依据;\n"
-    "- 不能退:不要调用任何工具,说清不能退的原因,并告知可联系人工客服进一步确认。\n"
-    "依据政策证据判断,不要臆造条款;时效/金额表述以平台售后规则为准。\n"
-    "## 订单数据\n"
-)
-
 # fallback_script 出口按意图分文案(README L200,224):闲聊把话题引回产品;其他请用户说具体些
 SCRIPT_REPLY_CHITCHAT = "我暂时还不会回答这个,请告诉我你对我们产品的任何咨询~商品、订单、物流、售后都可以问我哦。"
 SCRIPT_REPLY_OTHER = "抱歉,我不太确定您的意思。您可以把问题说得更具体些吗?比如您想咨询的商品、某个订单,或退款/售后问题。"
