@@ -75,10 +75,14 @@ def topics(raw: str, resolved: str) -> set[str]:
 def _facts(text: str) -> dict:
     text = re.sub(r"[ \t]", "", text)
     facts = {}
-    for part in re.split(r"[，,。；;\n]", text):
+    # 改址前的地名和未定的候选地址都不能确认附加费。订单金额仍从整句提取。
+    destination = re.split(r"(?:改|换)(?:寄|发|送|到|成|为|地址)|(?:现在|这次)(?:寄|发|送)", text)[-1]
+    if re.search(r"[没未]有?(?:定|确定|决定|确认|选好)|待定|(?:地址|目的地|地区)[还尚]?不确定", destination):
+        destination = ""
+    for part in re.split(r"[，,。；;\n]", destination):
         if re.search(r"不确定|不清楚|不知道|是否|可能|未确认|不属|不是|非偏远|不算偏远", part):
             continue
-        if "内蒙古" in text:
+        if "内蒙古" in destination:
             if (re.search(r"(?:已划为|确定是|确认是|属于)偏远(?:地区)?(?=的地址|的区域|$)", part)
                     and not re.search(r"不|未|没|如果|疑问", part)):
                 facts["remote"] = True
@@ -94,7 +98,9 @@ def policy_input(raw: str, resolved: str, history: str = "") -> dict:
     keys = topics(raw, resolved)
     # 对话中消解结果和客服原话只提示主题，不能替用户确认地址或金额。
     facts = _facts(raw if history or raw == resolved or topics(raw, "") else raw + "\n" + resolved)
-    if history and re.search(_FOLLOWUP, raw) and not re.search(r"型号|商品|尺寸|价格|[A-Za-z]-", raw):
+    followup = re.search(_FOLLOWUP, raw)
+    amount_query = _AMOUNT_QUERY.fullmatch(raw) and (followup or re.search(r"多少|几[块元]|金额", raw))
+    if history and (amount_query or followup) and not re.search(r"型号|商品|尺寸|价格|[A-Za-z]-", raw):
         turns = re.split(r"(?m)^用户:", history)
         question, _, reply = turns[-1].partition("客服:")
         prior = topics(question, "")
@@ -103,7 +109,7 @@ def policy_input(raw: str, resolved: str, history: str = "") -> dict:
             if "shipping.base" in keys and "门槛" not in raw:
                 keys.discard("shipping.threshold")
         # 仅在同项费用的纯金额追问中沿用上轮明示条件。新地址或新条件须按本轮重判。
-        if len(turns) > 1 and _AMOUNT_QUERY.fullmatch(raw):
+        if len(turns) > 1 and amount_query:
             shared = keys & prior
             previous = _facts(question)
             if "shipping.remote" in shared and "remote" in previous:

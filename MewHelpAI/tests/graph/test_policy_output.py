@@ -108,7 +108,7 @@ async def test_amount_followup_uses_user_question_across_multiline_reply(client)
     assert "无法确认基础运费" in visible and "99 元" not in visible
 
 
-@pytest.mark.parametrize("query", ["那笔具体要收多少元？", "附加费是多少钱？", "还得再付多少钱？"])
+@pytest.mark.parametrize("query", ["那笔具体要收多少元？", "附加费是多少钱？", "还得再付多少钱？", "附加费多少？"])
 async def test_amount_followup_keeps_explicit_destination(client, query):
     _, done = await chat(client, "货要发到西藏，是否另收附加费？")
     frames, _ = await chat(client, query, done["conversation_id"])
@@ -116,6 +116,23 @@ async def test_amount_followup_keeps_explicit_destination(client, query):
     assert "12 元" in visible
     assert [c["key"] for f in frames if f.get("event") == "citations"
             for c in f["items"]] == ["shipping.remote"]
+
+
+@pytest.mark.parametrize(("destination", "remote"), [
+    ("原来寄西藏，现在改寄上海", False),
+    ("西藏和上海还没定", False),
+    ("本来发新疆或深圳，地址暂未确定", False),
+    ("一开始填西藏，目的地还不确定", False),
+    ("之前填内蒙古，现在改到西藏", True),
+])
+async def test_only_current_confirmed_destination_applies_across_turns(client, destination, remote):
+    first, done = await chat(client, destination + "，附加费怎么算？")
+    second, _ = await chat(client, "那笔多少钱？", done["conversation_id"])
+    for frames in (first, second):
+        visible = "".join(f["delta"] for f in frames if "delta" in f)
+        assert ("12 元" in visible) == remote
+        assert ("请提供收货地区" in visible) == (not remote)
+        assert any(f.get("items") for f in frames if f.get("event") == "citations") == remote
 
 
 @pytest.mark.parametrize(("prior", "query", "rewrite"), [
