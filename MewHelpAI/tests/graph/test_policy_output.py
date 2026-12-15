@@ -123,6 +123,10 @@ async def test_amount_followup_keeps_explicit_destination(client, query):
     ("西藏和上海还没定", False),
     ("本来发新疆或深圳，地址暂未确定", False),
     ("一开始填西藏，目的地还不确定", False),
+    ("可能改寄西藏", False),
+    ("我没有改寄新疆", False),
+    ("原来填西藏，现在不打算改到新疆", False),
+    ("之前还没确定，现在已经改寄西藏", True),
     ("之前填内蒙古，现在改到西藏", True),
 ])
 async def test_only_current_confirmed_destination_applies_across_turns(client, destination, remote):

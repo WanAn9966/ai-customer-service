@@ -76,7 +76,12 @@ def _facts(text: str) -> dict:
     text = re.sub(r"[ \t]", "", text)
     facts = {}
     # 改址前的地名和未定的候选地址都不能确认附加费。订单金额仍从整句提取。
-    destination = re.split(r"(?:改|换)(?:寄|发|送|到|成|为|地址)|(?:现在|这次)(?:寄|发|送)", text)[-1]
+    changes = re.split(r"(?:改|换)(?:寄|发|送|到|成|为|地址)|(?:现在|这次)(?:寄|发|送)", text)
+    destination = changes[-1]
+    if len(changes) > 1:
+        modifier = re.split(r"[，,。；;\n]", changes[-2])[-1]
+        if re.search(r"不|没|未|别|可能|也许|或许|是否|能否|如果|假如|考虑|打算|计划|准备", modifier):
+            destination = ""
     if re.search(r"[没未]有?(?:定|确定|决定|确认|选好)|待定|(?:地址|目的地|地区)[还尚]?不确定", destination):
         destination = ""
     for part in re.split(r"[，,。；;\n]", destination):
