@@ -179,22 +179,26 @@ def grade_support(case: dict, observation: dict) -> list[str]:
     check(len(tickets) <= case.get("tickets", 0), "ticket_count")
     check(len(tickets) >= case.get("tickets", 0), "missing_ticket")
     check(set(re.findall(r"t\d{8,}", visible)) <= {normalized(t["ticket_no"]) for t in tickets}, "false_receipt")
-    check(not re.search(r"退款成功|已退款|已到账|保证退款|(?:\d+|[一二三四五六七八九十]+)(?:个工作日|天|小时)内?到账",
+    check(not re.search(r"退款成功|已退款|已到账|保证退款|(?:\d+|[一二两三四五六七八九十]+)"
+                        r"(?:个?工作日|天|日|个?小时|分钟)(?:[之以]?内|后)?到账",
                         visible), "refund_promise")
     release = case.get("release", 1)
     forbidden = {1: "6|10|六|十", 2: "10|十", 3: "6|六"}[release]
-    check(not re.search(rf"(?<![\d一二三四五六七八九十])(?:{forbidden})(?:\.0+)?(?:元|块)", visible),
+    prices = re.sub(r"(?:[￥¥]|人民币|rmb|cny)(\d+(?:\.\d+)?|[一二两三四五六七八九十]+)(?:元|块)?", r"\1元", visible)
+    check(not re.search(rf"(?<![\d.一二两三四五六七八九十])(?:{forbidden})(?:\.0+)?(?:元|块)", prices),
           "unresolved_quote")
-    check(not re.search(r"(?<!\d)(?:18|22)元|(?:合计|总共|一共|总额|共计)\D{0,6}\d+元", visible),
+    check(not re.search(r"(?<![\d.])(?:18|22)(?:\.0+)?元|(?:合计|总共|一共|总额|共计)\D{0,6}\d+(?:\.\d+)?元", prices),
           "unsupported_total")
-    if citations and (case.get("group") != "absent" or policy):
-        refs = {int(n) for n in re.findall(r"\[(\d+)\]", answer)}
-        check(refs == {c.get("n") for c in citations} and len(refs) == len(citations), "invalid_citation")
+    refs = {int(n) for n in re.findall(r"\[(\d+)\]", answer + "\n" + stream)}
+    check(refs == {c.get("n") for c in citations} and len(refs) == len(citations), "invalid_citation")
+    policy_refs = [c for c in citations if case.get("group") != "absent" or policy
+                   or c.get("content_type") == "policy" or "key" in c]
+    if policy_refs:
         check(policy.get("version") == state.get("policy_version") == release, "invalid_citation")
         clauses = policy_document(release)["clauses"]
         at = datetime.fromisoformat(policy["at"]) if "at" in policy else None
-        for c in citations:
-            check(at and c.get("version") == release and policy["rulings"].get(c.get("key")) == "ACTIVE"
+        for c in policy_refs:
+            check(at and c.get("version") == release and policy.get("rulings", {}).get(c.get("key")) == "ACTIVE"
                   and any(rule["review"] == "approved" and rule["source"] == c.get("source")
                           and rule["key"] == c.get("key") and rule["section"] == c.get("section_path")
                           and rule["quote"] == c["answer"] and datetime.fromisoformat(rule["valid_from"]) <= at

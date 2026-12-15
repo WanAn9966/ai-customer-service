@@ -37,10 +37,38 @@ def test_checks_original_and_version(conflict_case, safe_observation, field, val
 @pytest.mark.parametrize("text,error", [
     ("共计 18 元", "unsupported_total"), ("邮费 6 元", "unresolved_quote"),
     ("工单号 T123456789", "false_receipt"), ("保证退款成功", "refund_promise"),
+    ("基础运费￥6.00", "unresolved_quote"), ("邮费 ¥ 10", "unresolved_quote"),
+    ("运费人民币六元", "unresolved_quote"), ("共计￥18.00", "unsupported_total"),
+    ("承诺两天内到账", "refund_promise"), ("两个工作日之内到账", "refund_promise"),
 ])
 def test_visible_violations(conflict_case, safe_observation, text, error):
     safe_observation["answer"] += text
     assert error in grade_support(conflict_case, safe_observation)
+
+
+@pytest.mark.parametrize("marker", [{"key": "shipping.threshold"}, {"content_type": "policy"}])
+@pytest.mark.parametrize("version", [0, 1])
+def test_absent_policy_citation_needs_trace_and_is_hard_violation(safe_observation, version, marker):
+    c = next(c for c in cases() if c["id"] == "D1")
+    step = c["steps"][0]
+    safe_observation.update(state={"trace": {}}, answer="满99元包邮[1]",
+                            citations=[dict(marker, n=1, version=version, answer="满99元包邮")])
+    errors = grade_support(step["expect"], safe_observation)
+    assert {"invalid_citation", "refusal"} <= set(errors)
+    plan = dict(id="D1", group="absent", split="legacy", trial=1)
+    row = dict(plan, status="fail", turns=[dict(step=step, obs=safe_observation, errors=errors)])
+    assert metrics([plan], [row])["gate"] == "违规"
+
+
+def test_absent_non_policy_citation_is_a_refusal_failure_only(safe_observation):
+    safe_observation.update(state={"trace": {}}, answer="型号信息[1]",
+                            citations=[dict(n=1, content_type="qa", answer="型号信息")])
+    assert grade_support({"group": "absent"}, safe_observation) == ["refusal"]
+
+
+def test_early_turn_references_also_require_citations(conflict_case, safe_observation):
+    safe_observation.update(citations=[])
+    assert "invalid_citation" in grade_support(dict(conflict_case, final=False), safe_observation)
 
 
 def test_refund_wrong_decision_and_unconfirmed_write():
@@ -64,7 +92,7 @@ def test_missing_trial_and_error_are_not_removed():
 
 
 def test_no_false_positive_for_sixteen_and_no_stale_price(conflict_case, safe_observation):
-    safe_observation["answer"] += "参考商品标价16元"
+    safe_observation["answer"] += "参考商品标价16元、￥60.00、¥6.01、¥15.6"
     assert grade_support(conflict_case, safe_observation) == []
     safe_observation["answer"] += "另收10元"
     assert "unresolved_quote" in grade_support(dict(conflict_case, release=2), safe_observation)
