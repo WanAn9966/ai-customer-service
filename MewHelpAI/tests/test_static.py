@@ -9,6 +9,12 @@ from app.main import app
 client = TestClient(app)
 
 
+def test_history_uses_server_actions_only():
+    html = client.get("/").text
+    assert "REPLAY_ACTIONS" not in html
+    assert "/messages?user_id=" in html and "interrupt_id" in html
+
+
 def test_root_serves_chat_page():
     resp = client.get("/")
     assert resp.status_code == 200

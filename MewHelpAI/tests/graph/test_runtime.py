@@ -170,6 +170,7 @@ async def test_stream_turn_emits_interrupt_event(monkeypatch, no_summary_task):
     monkeypatch.setattr(runtime.repository, "append_message", fake_append)
 
     class Intr:
+        id = "original"
         def __init__(self, value): self.value = value
 
     class FakeGraph:
@@ -187,6 +188,7 @@ async def test_stream_turn_emits_interrupt_event(monkeypatch, no_summary_task):
         events.append(event)
     intr = [e for e in events if e["type"] == "interrupt"]
     assert intr and intr[0]["kind"] == "select_order"
+    assert intr[0]["interrupt_id"] == "original"
     assert intr[0]["orders"] == [{"order_id": "1001"}]
     assert intr[0]["conversation_id"] == 9   # 中断带会话号供前端续跑(无 done 帧)
 

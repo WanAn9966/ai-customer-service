@@ -2,10 +2,13 @@
 # 后端八股网站：xiaolincoding.com
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
+import asyncio
 import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, RemoveMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
@@ -17,6 +20,7 @@ from app.core import budget, memory
 from app.db import operations, repository
 from app.graph.build import build_graph
 from app.graph.nodes import resolve_answer
+from app.tools import business
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,23 @@ CITATION_NODES = {"retrieve_knowledge", "policy_answer", "refund_decision"}
 
 _graph = None
 _cm = None  # AsyncSqliteSaver context manager,持有以免被 GC
+_guards: dict[int, tuple[asyncio.Lock, int]] = {}
+
+
+@asynccontextmanager
+async def conversation_guard(cid: int):
+    """单 worker 内按会话排队。计数包含等待者，取消等待也必须归还。"""
+    lock, users = _guards.get(cid, (asyncio.Lock(), 0))
+    _guards[cid] = lock, users + 1
+    try:
+        async with lock:
+            yield
+    finally:
+        _, users = _guards[cid]
+        if users == 1:
+            del _guards[cid]
+        else:
+            _guards[cid] = lock, users - 1
 
 
 class ConversationNotFound(Exception):
@@ -127,7 +148,45 @@ def _interrupt_payload(state: dict):
     intr = state.get("__interrupt__")
     if not intr:
         return None
-    return intr[0].value
+    return _card(intr[0])
+
+
+def _card(interrupt):
+    value = interrupt.value
+    if value["type"] == "select_order":
+        return dict(value, interrupt_id=interrupt.id)
+    return value
+
+
+async def _snapshot(cid):
+    return await get_graph().aget_state({"configurable": {"thread_id": str(cid)}})
+
+
+async def current_card(uid, cid):
+    snap = await _snapshot(cid)
+    if len(snap.interrupts) != 1:
+        return None
+    if snap.values["user_id"] != uid or snap.values["conversation_id"] != cid:
+        raise operations.OperationNotFound
+    card = _card(snap.interrupts[0])
+    if card["type"] == "select_order":
+        if not card.get("expires_at") or operations.now() >= datetime.fromisoformat(card["expires_at"]):
+            return None
+    elif not card.get("operation_id"):
+        return None
+    return dict(card, user_id=uid, conversation_id=cid, source_message_id=snap.values["source_message_id"])
+
+
+async def check_selection(uid, cid, interrupt_id, order_id):
+    conv = await repository.get_conversation(cid)
+    if conv is None or conv.user_id != uid:
+        raise operations.OperationNotFound
+    card = await current_card(uid, cid)
+    if (not card or card["type"] != "select_order" or card["interrupt_id"] != interrupt_id
+            or order_id not in {o["order_id"] for o in card["orders"]}):
+        raise operations.OperationConflict
+    if not business.owns_order(uid, order_id):
+        raise operations.OperationNotFound
 
 
 async def _final_state(cid: int) -> dict:
@@ -164,28 +223,52 @@ async def settle_layers(cid: int, state: dict | None,
         logger.exception("分层结算失败 conv=%s(不影响本轮回复)", cid)
 
 
+@asynccontextmanager
+async def _new_turn(user_id, message, conversation_id):
+    if conversation_id is None:
+        cid, summary, upto, layer1 = await _ensure_conversation(user_id, None)
+    else:
+        cid = conversation_id
+    async with conversation_guard(cid):
+        unfinished = None
+        if conversation_id is not None:
+            _, summary, upto, layer1 = await _ensure_conversation(user_id, cid)
+            snap = await _snapshot(cid)
+            # 选单只存在于 checkpoint，新的图输入自动替换。写操作先核实业务结果。
+            if snap.interrupts:
+                card = snap.interrupts[0].value
+                if card.get("operation_id"):
+                    await operations.supersede_confirmation(user_id, cid, card["operation_id"])
+                last = snap.values["messages"][-1]
+                if getattr(last, "tool_calls", None):
+                    unfinished = RemoveMessage(id=last.id)
+        msg_id = await repository.append_message(cid, "user", content=message)
+        data = _graph_input(user_id, message, cid, msg_id, summary, upto, layer1)
+        if unfinished:
+            data["messages"].insert(0, unfinished)  # 未执行的工具调用不能传给下轮模型
+        yield cid, data
+
+
 async def run_turn(user_id, message, conversation_id) -> dict:
     """非流式:落 user 消息 → ainvoke → 返回终态(供 /api/agent、eval)。遇 interrupt 带 orders。"""
-    cid, summary, upto, layer1 = await _ensure_conversation(user_id, conversation_id)
-    msg_id = await repository.append_message(cid, "user", content=message)
-    # ch09:langfuse_session_id 让同一会话多轮在 Langfuse 界面串成一组(未挂回调时无害)
-    config = {"configurable": {"thread_id": str(cid)},
-              "metadata": {"langfuse_session_id": str(cid)}}
-    final = await get_graph().ainvoke(
-        _graph_input(user_id, message, cid, msg_id, summary, upto, layer1), config)
-    await settle_layers(cid, final, upto, layer1)  # 层1 超预算就降级一批(纯计算)
-    await summarizer.maybe_schedule_summary(cid)   # ch07 轮后触发检查(后台跑,不阻塞返回)
+    async with _new_turn(user_id, message, conversation_id) as (cid, data):
+        config = {"configurable": {"thread_id": str(cid)},
+                  "metadata": {"langfuse_session_id": str(cid)}}
+        final = await get_graph().ainvoke(data, config)
+        await settle_layers(cid, final, data["summary_upto_msg_id"], data["layer1_from_msg_id"])
+        await summarizer.maybe_schedule_summary(cid)
     return {"conversation_id": cid, "state": final, "interrupt": _interrupt_payload(final)}
 
 
 async def resume_turn(conversation_id: int, resume_value) -> dict:
     """非流式续跑(供 /api/agent、eval):Command(resume) 回填后跑到下一个中断或结束。"""
-    if await repository.get_conversation(conversation_id) is None:
-        raise ConversationNotFound(conversation_id)
-    config = {"configurable": {"thread_id": str(conversation_id)},
-              "metadata": {"langfuse_session_id": str(conversation_id)}}
-    final = await get_graph().ainvoke(Command(resume=resume_value), config)
-    await summarizer.maybe_schedule_summary(conversation_id)
+    async with conversation_guard(conversation_id):
+        if await repository.get_conversation(conversation_id) is None:
+            raise ConversationNotFound(conversation_id)
+        config = {"configurable": {"thread_id": str(conversation_id)},
+                  "metadata": {"langfuse_session_id": str(conversation_id)}}
+        final = await get_graph().ainvoke(Command(resume=resume_value), config)
+        await summarizer.maybe_schedule_summary(conversation_id)
     return {"conversation_id": conversation_id, "state": final,
             "interrupt": _interrupt_payload(final)}
 
@@ -210,12 +293,12 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                     yield {"type": "delta", "text": text}
         elif mode == "updates":
             if "__interrupt__" in chunk:
-                payload = chunk["__interrupt__"][0].value
+                payload = _interrupt_payload(chunk)
                 # 带上 conversation_id:中断时不发 done 帧,前端要靠这个才知道续跑用哪个会话。
                 # ch08:负载按中断类型透传(select_order 带 orders,confirm_ticket 带 preview),
                 # 前端按 kind 分发。
                 ev = {"type": "interrupt", "kind": payload.get("type", ""), "conversation_id": cid}
-                for k in ("orders", "preview", "operation_id"):
+                for k in ("orders", "preview", "operation_id", "interrupt_id"):
                     if payload.get(k) is not None:
                         ev[k] = payload[k]
                 # Drain astream before exposing resume: LangGraph finishes checkpoint writes
@@ -256,21 +339,16 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
 
 async def stream_turn(user_id, message, conversation_id) -> AsyncIterator[dict]:
     """流式:落 user 消息 → astream 多模式 → 事件 dict(供 /api/chat 转 SSE)。"""
-    cid, summary, upto, layer1 = await _ensure_conversation(user_id, conversation_id)
-    msg_id = await repository.append_message(cid, "user", content=message)
-    async for ev in _stream_events(
-            cid, _graph_input(user_id, message, cid, msg_id, summary, upto, layer1)):
-        yield ev
-    await settle_layers(cid, None, upto, layer1)   # 流式拿不到终态,内部自取
-    await summarizer.maybe_schedule_summary(cid)   # ch07 流吐完再触发(后台跑,不阻塞)
+    async with _new_turn(user_id, message, conversation_id) as (cid, data):
+        async for ev in _stream_events(cid, data):
+            yield ev
+        await settle_layers(cid, None, data["summary_upto_msg_id"], data["layer1_from_msg_id"])
+        await summarizer.maybe_schedule_summary(cid)
 
 
-async def check_confirmation(conversation_id: int, operation_id: str) -> None:
-    snap = await get_graph().aget_state({"configurable": {"thread_id": str(conversation_id)}})
-    if len(snap.interrupts) != 1:
-        raise operations.OperationConflict
-    card = snap.interrupts[0].value
-    if card.get("type") != "confirm_ticket" or card.get("operation_id") != operation_id:
+async def check_confirmation(uid: str, conversation_id: int, operation_id: str) -> None:
+    card = await current_card(uid, conversation_id)
+    if not card or card["type"] != "confirm_ticket" or card["operation_id"] != operation_id:
         raise operations.OperationConflict
 
 

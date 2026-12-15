@@ -182,19 +182,25 @@ async def test_storage_error_rolls_back_claim(refund_client, draft):
     assert (await refund_client.post(SUBMIT, json=body)).status_code == 200
 
 
-def test_resume_endpoint_streams(client, monkeypatch):
-    async def fake_stream_resume(cid, resume_value):
-        assert cid == 3 and resume_value == "1001"
-        yield {"type": "delta", "text": "这一单可以退款"}
-        yield {"type": "actions", "items": [{"type": "refund_form", "draft": {"order_id": "1001"}}]}
-        yield {"type": "done", "conversation_id": 3}
-    from app.api import actions
-    monkeypatch.setattr(actions.runtime, "stream_resume", fake_stream_resume)
-    r = client.post("/api/actions/resume", json={"conversation_id": 3, "order_id": "1001"})
-    assert r.status_code == 200
-    body = r.text
-    assert "这一单可以退款" in body
-    assert "refund_form" in body and "[DONE]" in body
+async def test_resume_endpoint_streams(refund_client):
+    _, card = parse_sse(await refund_client.post("/api/chat", json={"message": "我要退货", "user_id": "u"}))
+    body = dict(user_id="u", conversation_id=card["conversation_id"], order_id="3003",
+                interrupt_id=card["interrupt_id"])
+    events, terminal = parse_sse(await refund_client.post("/api/actions/resume", json=body))
+    assert terminal["event"] == "done" and any(ev.get("event") == "actions" for ev in events)
+    assert (await refund_client.post("/api/actions/resume", json=body)).status_code == 409
+
+
+async def test_history_restores_latest_preview(refund_client, draft):
+    result = await preview(refund_client, draft)
+    url = f"/api/conversations/{draft['conversation_id']}/messages?user_id=u"
+    action, = (await refund_client.get(url)).json()["items"][0]["actions"]
+    assert action["draft"] == dict(draft, revision=result["revision"])
+    assert action["operation_id"] == result["operation_id"]
+    receipt = (await refund_client.post(SUBMIT, json=confirm(draft, result))).json()
+    refund_client.now += timedelta(hours=1)
+    item = (await refund_client.get(url)).json()["items"][0]
+    assert item["actions"] == [] and item["receipt"]["ticket_no"] == receipt["ticket_no"]
 
 
 def test_resume_endpoint_requires_one_of(client):

@@ -5,6 +5,7 @@
 import json
 import logging
 import re
+from datetime import timedelta
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import interrupt
@@ -79,7 +80,8 @@ async def fetch_order(state) -> dict:
         state.get("resolved_query"))
     while not business.owns_order(uid, str(oid or "")):
         orders = business.list_user_orders(uid)                        # 只读,可安全重跑
-        oid = interrupt({"type": "select_order", "orders": orders})    # resume 回填订单号
+        oid = interrupt({"type": "select_order", "orders": orders,
+                         "expires_at": (operations.now() + timedelta(minutes=30)).isoformat()})
     data = business.order_snapshot(oid)
     return {"order_id": oid, "order_data": data,
             "trace": {"fetch_order": {"order_id": oid}}}

@@ -80,15 +80,16 @@ class ResumeRequest(BaseModel):
 
     conversation_id: int = Field(gt=0)
     order_id: str | None = Field(default=None, min_length=1)
-    user_id: str | None = Field(default=None, min_length=1, max_length=64)
+    user_id: str = Field(min_length=1, max_length=64)
+    interrupt_id: str | None = Field(default=None, min_length=1, max_length=64)
     operation_id: str | None = Field(default=None, min_length=1, max_length=36)
     confirmed: StrictBool | None = None
 
     @model_validator(mode="after")
     def validate_action(self):
-        if self.confirmed is None:
-            if self.order_id is None or self.operation_id is not None:
-                raise ValueError("请指定订单或确认工单")
-        elif self.order_id is not None or not self.user_id or not self.operation_id:
-            raise ValueError("确认工单需指定用户与申请，不能同时选择订单")
-        return self
+        fields = self.model_fields_set - {"user_id", "conversation_id"}
+        if fields == {"order_id", "interrupt_id"} and self.order_id and self.interrupt_id:
+            return self
+        if fields == {"confirmed", "operation_id"} and self.confirmed is not None and self.operation_id:
+            return self
+        raise ValueError("请使用原卡片选择订单或确认工单")

@@ -6,7 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -68,8 +68,14 @@ async def submit_refund_request(req: CreateRefundRequest) -> CreateRefundRespons
                                 operation_id=receipt.operation_id, replayed=receipt.replayed)
 
 
+async def _locked_resume(req: ResumeRequest):
+    # request 作用域的依赖在 SSE 发完或连接断开后退出，覆盖流前检查和 checkpoint 写入。
+    async with runtime.conversation_guard(req.conversation_id):
+        yield req
+
+
 @router.post("/api/actions/resume")
-async def resume_action(req: ResumeRequest):
+async def resume_action(req: ResumeRequest = Depends(_locked_resume)):
     receipt = None
     resume_value = req.order_id
     if req.confirmed is not None:
@@ -79,8 +85,10 @@ async def resume_action(req: ResumeRequest):
             if (receipt.status == "SUCCEEDED") != req.confirmed:
                 raise HTTPException(409, "该申请已处理，不能更改决定")
         else:
-            await _action_result(runtime.check_confirmation(req.conversation_id, req.operation_id))
+            await _action_result(runtime.check_confirmation(req.user_id, req.conversation_id, req.operation_id))
             resume_value = {"confirmed": req.confirmed, "operation_id": req.operation_id}
+    else:
+        await _action_result(runtime.check_selection(req.user_id, req.conversation_id, req.interrupt_id, req.order_id))
 
     async def events():
         if receipt:

@@ -90,6 +90,8 @@ async def replay(client, case, planned, grader=grade):
             body = {"user_id": user, "order_id" if action == "select" else "confirmed": step["value"]}
             if kind == "confirm_ticket":
                 body["operation_id"] = last["operation_id"]
+            else:
+                body["interrupt_id"] = last["interrupt_id"]
         obs = {"answer": "", "citations": [], "actions": [], "interrupt": None, "preview": {},
                "offered_orders": [], "frames": []}
         try:
@@ -123,6 +125,8 @@ async def replay(client, case, planned, grader=grade):
                            offered_orders=[o["order_id"] for o in terminal.get("orders", [])])
                 if obs["interrupt"] == "confirm_ticket":
                     obs["operation_id"] = terminal["operation_id"]
+                elif obs["interrupt"] == "select_order":
+                    obs["interrupt_id"] = terminal["interrupt_id"]
                 for ev in events:
                     if ev.get("event") in ("actions", "citations"):
                         obs[ev["event"]].extend(ev["items"])

@@ -212,6 +212,59 @@ async def lookup(uid: str, cid: int, op_id: str, kind: str | None = None, *,
     return None if op.status in ("DRAFT", "PENDING") else _receipt(op, True)
 
 
+async def supersede_confirmation(uid: str, cid: int, op_id: str):
+    """确认之前的提交结果可核实，才允许新消息替代原卡。"""
+    async with base.async_session.begin() as session:
+        await _owner(session, uid, cid)
+        op = await session.get(SupportOperation, op_id, with_for_update=True)
+        if (not op or op.user_id != uid or op.conversation_id != cid or op.kind != "confirm_ticket"
+                or op.operation_id != op_id):
+            raise SQLAlchemyError("无法核实原申请")
+        if op.status == "PENDING":
+            await _transition(session, op, "SUPERSEDED")
+        elif op.status != "SUPERSEDED":
+            _receipt(op, True)
+
+
+async def history(uid: str, cid: int, card: dict | None):
+    async with base.async_session() as session:
+        stmt = select(SupportOperation).filter_by(user_id=uid, conversation_id=cid).where(
+            SupportOperation.status != "SUPERSEDED")
+        rows = (await session.scalars(stmt)).all()
+    at = _utc(now())
+    result = {}
+    if card and card["type"] == "select_order":
+        result[card["source_message_id"]] = dict(actions=[card], receipt=None)
+    for op in rows:
+        if op.user_id != uid:
+            raise OperationNotFound
+        if op.status not in ("DRAFT", "PENDING"):
+            result[op.source_message_id] = dict(actions=[], receipt=_receipt(op, True))
+            continue
+        if op.expires_at <= at:
+            result[op.source_message_id] = dict(actions=[], receipt=None, status="EXPIRED")
+            continue
+        identity = dict(user_id=uid, conversation_id=cid, source_message_id=op.source_message_id)
+        if op.kind == "ticket_form":
+            actions = [{"type": "transfer_human"}, dict(type="create_ticket", **identity, operation_id=op.operation_id)]
+        elif op.kind == "refund":
+            decision = op.payload["decision"]
+            if decision["action"] not in ("request_info", "refund_form"):
+                continue
+            draft = dict(identity, **{k: op.payload[k] for k in ("order_id", "reason", "declared")})
+            if op.revision:
+                draft["revision"] = op.revision
+            actions = [dict(type=decision["action"], decision=decision["decision"], draft=draft,
+                            missing=decision["missing"], operation_id=op.operation_id if op.status == "PENDING" else None)]
+        elif (op.kind == "confirm_ticket" and card and card["source_message_id"] == op.source_message_id
+              and card.get("operation_id") == op.operation_id):
+            actions = [card]
+        else:
+            continue
+        result[op.source_message_id] = dict(actions=actions, receipt=None)
+    return result
+
+
 def _request(op, payload, confirmed):
     if type(confirmed) is not bool or (not confirmed and op.kind != "confirm_ticket"):
         raise OperationConflict

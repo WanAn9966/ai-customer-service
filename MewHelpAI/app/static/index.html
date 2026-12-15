@@ -382,10 +382,11 @@
     :is(#refundMask,#ticketMask) .ticket-field label { font-size: 14px; }
     #refundResult { line-height: 1.6; font-size: 14px; }
     @media (prefers-reduced-motion: reduce) {
-      .ticket-action, .ticket-confirm button { transition: none; }
+      .action-btn, .conv-item, .order-card { transition: none; }
+      .row, .bubble, .order-card { animation: none; }
     }
     @media (prefers-reduced-motion: no-preference) {
-      .ticket-confirm { animation: pop 160ms; transition: opacity 160ms; }
+      .ticket-confirm, .order-card { animation: pop 160ms; transition: transform 120ms, opacity 160ms; }
       :is(#refundMask,#ticketMask) { display: flex; opacity: 0; visibility: hidden; transition: opacity 160ms; }
       :is(#refundMask,#ticketMask).open { visibility: visible; opacity: 1; }
       :is(#refundMask,#ticketMask).open .ticket-modal, :is(#refundMask,#ticketMask) .ticket-field, :is(.refund-action,.ticket-action,.ticket-confirm button) { animation: pop 160ms; }
@@ -406,7 +407,7 @@
       font-family: inherit; color: var(--ink);
     }
     .order-card:hover:not(:disabled) { background: #ffedd6; }
-    .order-card:active:not(:disabled) { transform: translate(3px, 3px); box-shadow: none; }
+    .order-card:active:not(:disabled) { transform: scale(.97); box-shadow: none; }
     .order-card:disabled { cursor: not-allowed; opacity: .55; }
     .order-card.picked { background: #ffe0b3; opacity: 1; }
     .order-card .oc-top { font-size: 13px; font-weight: 700; }
@@ -659,7 +660,7 @@
     }
 
     function setBusy(busy) {
-      sendBtn.disabled = busy;
+      newChatBtn.disabled = sendBtn.disabled = busy;
       inputEl.disabled = busy;
       if (!busy) inputEl.focus();
     }
@@ -858,6 +859,10 @@
       const bar = document.createElement("div");
       bar.className = "action-bar";
       for (const a of items) {
+        if (a.type === "confirm_ticket" || (a.type === "select_order" && a.interrupt_id)) {
+          renderInterrupt(bubble, a.type, a);
+          continue;
+        }
         if (a.type === "select_order") {
           // ch08:报了不属于自己的订单号被拒,把他名下的单列出来点选。拒绝之后得给条出路,
           // 否则用户既查不到,也不知道自己的单号是多少
@@ -947,7 +952,11 @@
         const data = await resp.json();
         if (ticketForm !== current) return;
         if (!resp.ok) {
-          ticketErr.textContent = resp.status === 409 ? "申请已变更或失效，请核对原申请" : "暂时无法核实，请重试原申请";
+          if (resp.status === 409 || resp.status === 404) {
+            current.trigger.disabled = true;
+            ticketErr.textContent = "申请已变更或失效，请刷新查看原申请";
+            ticketSubmit.textContent = "申请已失效";
+          } else ticketErr.textContent = "暂时无法核实，请重试原申请";
           return;
         }
         closeTicketModal();
@@ -959,7 +968,7 @@
       } catch (e) {
         if (ticketForm === current) ticketErr.textContent = "暂时无法核实，请重试原申请";
       } finally {
-        if (ticketForm === current) {
+        if (ticketForm === current && !current.trigger.disabled) {
           ticketSubmit.disabled = false;
           ticketSubmit.textContent = "重试原申请";
         }
@@ -1010,6 +1019,7 @@
     function openRefundModal(trigger, draft) {
       if (draft.user_id !== getUserId() || draft.conversation_id !== getConversationId()) return;
       refund = { trigger, draft, pending: false, confirmation: null };
+      refundReason.disabled = false;
       refundOrder.value = draft.order_id;
       if (draft.reason === null) refundReason.selectedIndex = 0;
       else refundReason.value = draft.reason;
@@ -1067,6 +1077,14 @@
         const data = await resp.json();
         if (!confirmation && resp.status < 500) pendingPreviews.delete(draft);
         if (!resp.ok) {
+          if (resp.status === 404 || (!confirmation && resp.status === 409)) {
+            refund.trigger.disabled = true;
+            refund.changed = false;
+            refundResult.textContent = "";
+            refundErr.textContent = "申请已变更或失效，请刷新查看原申请";
+            refundSubmit.textContent = "申请已失效";
+            return;
+          }
           if (resp.status === 409) refund.confirmation = null;
           throw new Error(typeof data.detail === "string" ? data.detail : "请核对申请信息");
         }
@@ -1098,7 +1116,7 @@
         refundSubmit.disabled = false;
       } finally {
         refundCancel.disabled = false;
-        for (const el of refundMask.querySelectorAll("select,textarea")) el.disabled = false;
+        for (const el of refundMask.querySelectorAll("select,textarea")) el.disabled = !!refund?.trigger.disabled;
         if (refund) {
           refund.pending = false;
           if (refund.changed) {
@@ -1129,9 +1147,13 @@
           '<div class="oc-mid">' + (o.product || "") + '</div>' +
           '<div class="oc-bot">' + (o.status || "") + ' · ¥' + (o.amount ?? "") + '</div>';
         card.addEventListener("click", async () => {
+          if (sendBtn.disabled) return;
           wrap.querySelectorAll(".order-card").forEach((c) => (c.disabled = true));
           card.classList.add("picked");
-          await (onPick || pickThenResume)(o);
+          if (await onPick(o)) {
+            card.classList.remove("picked");
+            wrap.querySelectorAll(".order-card").forEach((c) => (c.disabled = false));
+          }
         });
         wrap.appendChild(card);
       }
@@ -1139,19 +1161,36 @@
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
-    // ch06:点完续跑图(有 interrupt 挂着)
-    async function pickThenResume(o) {
-      addRow("user").textContent = "选择订单 " + o.order_id;
+    function renderInterrupt(bubble, kind, data) {
+      const user_id = getUserId();
+      if (kind === "confirm_ticket") return renderTicketConfirm(bubble, data);
+      const { conversation_id, interrupt_id, orders } = data;
+      if (!interrupt_id) {
+        bubble.textContent = "选单已失效，请重新发起";
+        return;
+      }
+      renderOrderCards(bubble, orders, o => resumeCard(
+        { user_id, conversation_id, interrupt_id, order_id: o.order_id }, "选择订单 " + o.order_id));
+    }
+
+    async function resumeCard(body, label) {
+      if (sendBtn.disabled || body.conversation_id !== getConversationId() || body.user_id !== getUserId()) return;
+      addRow("user").textContent = label;
       const nb = addRow("bot");
       setBusy(true);
       try {
         await streamInto(nb, () => fetch("/api/actions/resume", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversation_id: getConversationId(), order_id: o.order_id }),
+          body: JSON.stringify(body),
         }));
       } catch (e) {
         nb.className = "bubble error";
-        nb.textContent = "续跑失败,请稍后重试";
+        if (e.status === 409 || e.status === 404) {
+          nb.textContent = "卡片已处理或失效，请刷新查看原会话";
+          return;
+        }
+        nb.textContent = "暂时无法核实，请重试原申请";
+        return true;
       } finally {
         setBusy(false);
       }
@@ -1187,24 +1226,13 @@
         btn.className = "action-btn" + (extraClass ? " " + extraClass : "");
         btn.textContent = text;
         btn.addEventListener("click", async () => {
-          if (conversation_id !== getConversationId() || user_id !== getUserId()) return;
+          if (sendBtn.disabled || conversation_id !== getConversationId() || user_id !== getUserId()) return;
           btns.querySelectorAll("button").forEach((b) => (b.disabled = true));
           card.classList.add("decided");
-          addRow("user").textContent = confirmed ? "确认提交工单" : "取消建单";
-          const nb = addRow("bot");
-          setBusy(true);
-          try {
-            await streamInto(nb, () => fetch("/api/actions/resume", {
-              method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ user_id, conversation_id, operation_id, confirmed }),
-            }));
-          } catch (e) {
-            nb.className = "bubble error";
-            nb.textContent = "暂时无法核实，请重试原申请";
+          if (await resumeCard({ user_id, conversation_id, operation_id, confirmed },
+                               confirmed ? "确认提交工单" : "取消建单")) {
             card.classList.remove("decided");
             btns.querySelectorAll("button").forEach((b) => (b.disabled = false));
-          } finally {
-            setBusy(false);
           }
         });
         return btn;
@@ -1218,7 +1246,7 @@
 
     // 读一条 SSE 流,按帧分发到 on.{delta,tool,citations,actions,interrupt};done 存 conversation_id;event: error 抛错
     async function readSSEStream(resp, on) {
-      if (!resp.ok || !resp.body) throw new Error("bad response");
+      if (!resp.ok || !resp.body) throw Object.assign(new Error("bad response"), { status: resp.status });
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -1291,8 +1319,7 @@
           interrupted = true;
           if (!structured) { bubble.innerHTML = ""; structured = true; }
           // ch08:中断按 kind 分发——select_order 弹订单卡,confirm_ticket 弹工单预览卡
-          if (data.kind === "confirm_ticket") renderTicketConfirm(bubble, data);
-          else renderOrderCards(bubble, data.orders || []);
+          renderInterrupt(bubble, data.kind, data);
         },
       });
       if (interrupted) return;
@@ -1359,45 +1386,46 @@
       }
     }
 
-    // 历史回载时补挂按钮:suggested_actions 不落库,但这两句话术是固定文案,
-    // 且转人工/建工单按钮不依赖当轮上下文(转人工纯前端模拟,建工单表单用户现填),
-    // 按文案精确匹配重建即可。话术改了这里要跟着改(单一来源在后端 prompts.py)。
-    const REPLAY_ACTIONS = [
-      { text: "抱歉,这个问题我暂时没有查到确切信息,不敢乱答。建议您联系人工客服进一步确认,以免给您错误的指引。",
-        actions: [{ type: "transfer_human" }] },
-      { text: "非常抱歉给您带来了不好的体验,我理解您的心情。您可以选择转接人工客服,或让我为您登记一张工单跟进处理。",
-        actions: [{ type: "transfer_human" }, { type: "create_ticket", draft: {} }] },
-    ];
-
     async function switchConversation(cid) {
-      // 已是当前会话且聊天区有内容才跳过;页面刚刷新时聊天区是空的,点当前会话也要回载
-      if (cid === getConversationId() && messagesEl.querySelector(".row")) return;
+      const uid = getUserId();
+      setBusy(true);
       setConversationId(cid);
       messagesEl.innerHTML = "";
       try {
-        const r = await fetch("/api/conversations/" + cid + "/messages");
-        if (r.ok) {
-          for (const m of ((await r.json()).items || [])) {
-            if (!m.content) continue;
-            if (m.role === "user") {
-              addRow("user").textContent = m.content;
-            } else {
-              const bubble = addRow("bot");
-              const textEl = document.createElement("div");
-              textEl.className = "bubble-text";
-              textEl.innerHTML = renderMarkdown(m.content);
-              bubble.appendChild(textEl);
-              const hit = REPLAY_ACTIONS.find((ra) => m.content.trim() === ra.text);
-              if (hit) renderActions(bubble, hit.actions);
-              addFeedbackBar(bubble);   // 反馈条(👍/👎)回载也要有,和直播轮一致
-            }
+        const r = await fetch("/api/conversations/" + cid + "/messages?user_id=" + encodeURIComponent(uid));
+        if (!r.ok) throw new Error("history unavailable");
+        const { items } = await r.json();
+        if (cid !== getConversationId() || uid !== getUserId()) return;
+        for (let i = 0; i < items.length; i++) {
+          const source = items[i];
+          if (source.role === "user") addRow("user").textContent = source.content;
+          const reply = source.role === "assistant" ? source :
+            items[i + 1]?.role === "assistant" ? items[++i] : null;
+          if (reply) {
+            const bubble = addRow("bot");
+            const textEl = document.createElement("div");
+            textEl.className = "bubble-text";
+            textEl.innerHTML = renderMarkdown(reply.content);
+            bubble.appendChild(textEl);
+            addFeedbackBar(bubble);
+          }
+          if (source.actions.length) renderActions(addRow("bot"), source.actions);
+          if (source.status === "EXPIRED") addRow("bot").textContent = "卡片已过期，请重新发起";
+          if (source.receipt) {
+            const { ticket_no, message } = source.receipt;
+            const text = ticket_no ? message + "，工单号 " + ticket_no : message;
+            if (reply?.content !== text) addRow("bot").textContent = text;
           }
         }
-      } catch (e) { /* 历史加载失败仍可继续聊 */ }
-      if (!messagesEl.children.length) renderEmptyState();
-      messagesEl.scrollTop = messagesEl.scrollHeight;
-      loadConversations();   // 刷新 active 高亮
-      inputEl.focus();
+      } catch (e) {
+        clearConversationId();
+        addRow("bot").textContent = "会话加载失败，请重新选择";
+      } finally {
+        if (!messagesEl.children.length) renderEmptyState();
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+        loadConversations();
+        setBusy(false);
+      }
     }
 
     function autoGrow() {
@@ -1421,9 +1449,12 @@
     });
 
     getUserId();
-    renderEmptyState();
-    loadConversations();              // ch07:进页面先拉会话列表
-    inputEl.focus();
+    if (getConversationId()) switchConversation(getConversationId());
+    else {
+      renderEmptyState();
+      loadConversations();
+      inputEl.focus();
+    }
   </script>
 </body>
 </html>

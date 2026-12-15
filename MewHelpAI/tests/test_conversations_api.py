@@ -4,8 +4,6 @@
 # 简历模版：jianli.xiaolinnote.com
 """ch07 验收配套:会话列表 / 历史消息两个只读接口(路由层,repository 打桩;
 真库行为在 test_repository.py::test_list_conversations_* 覆盖)。"""
-from types import SimpleNamespace
-
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -38,22 +36,25 @@ def test_list_conversations_passes_user_id(conv_client, monkeypatch):
     assert items[1]["has_summary"] is True
 
 
-def test_list_messages_serializes_dialog(conv_client, monkeypatch):
-    from app.api import conversations as api
+async def test_history_restores_original_form_and_receipt(refund_client):
+    from app.db import operations, repository
 
-    async def fake_get(cid):
-        return object()
-
-    async def fake_msgs(cid):
-        return [SimpleNamespace(role="user", content="订单1001到哪了", created_at=None),
-                SimpleNamespace(role="assistant", content="在路上", created_at=None)]
-    monkeypatch.setattr(api.repository, "get_conversation", fake_get)
-    monkeypatch.setattr(api.repository, "list_dialog_messages", fake_msgs)
-
-    r = conv_client.get("/api/conversations/7/messages")
-    assert r.status_code == 200
-    assert [(m["role"], m["content"]) for m in r.json()["items"]] == [
-        ("user", "订单1001到哪了"), ("assistant", "在路上")]
+    cid = await repository.create_conversation("u")
+    mid = await repository.append_message(cid, "user", "订单1001到哪了")
+    await repository.append_message(cid, "assistant", "在路上")
+    op = await operations.issue("u", cid, mid, "ticket_form", {})
+    url = f"/api/conversations/{cid}/messages"
+    assert (await refund_client.get(url)).status_code == 422
+    assert (await refund_client.get(url, params={"user_id": "v"})).status_code == 404
+    items = (await refund_client.get(url, params={"user_id": "u"})).json()["items"]
+    assert [(m["role"], m["content"]) for m in items] == [("user", "订单1001到哪了"), ("assistant", "在路上")]
+    assert items[0]["message_id"] == mid
+    form = next(a for a in items[0]["actions"] if a["type"] == "create_ticket")
+    assert form["operation_id"] == op and form["source_message_id"] == mid
+    receipt = await operations.finish("u", cid, op, "ticket_form", dict(description="物流", ticket_type="咨询"), True)
+    item = (await refund_client.get(url, params={"user_id": "u"})).json()["items"][0]
+    assert not item["actions"] and item["receipt"]["ticket_no"] == receipt.ticket_no
+    assert (await refund_client.get(url, params={"user_id": "v"})).status_code == 404
 
 
 def test_list_messages_404_when_missing(conv_client, monkeypatch):
@@ -62,4 +63,4 @@ def test_list_messages_404_when_missing(conv_client, monkeypatch):
     async def fake_get(cid):
         return None
     monkeypatch.setattr(api.repository, "get_conversation", fake_get)
-    assert conv_client.get("/api/conversations/999999/messages").status_code == 404
+    assert conv_client.get("/api/conversations/999999/messages?user_id=u").status_code == 404
