@@ -64,7 +64,10 @@ async def preview_refund(req: RefundPreviewRequest) -> RefundPreviewResponse:
 
 @router.post("/api/actions/create-refund", response_model=CreateRefundResponse)
 async def submit_refund_request(req: CreateRefundRequest) -> CreateRefundResponse:
-    return CreateRefundResponse(**await _refund_result(operations.accept_refund(req)))
+    payload = req.model_dump(exclude={"user_id", "conversation_id", "operation_id", "confirmed"})
+    receipt = await _refund_result(operations.finish(
+        req.user_id, req.conversation_id, req.operation_id, "refund", payload, req.confirmed))
+    return CreateRefundResponse(ticket_no=receipt.ticket_no, status=receipt.message)
 
 
 @router.post("/api/actions/resume")
