@@ -1,11 +1,12 @@
 import asyncio
+import json
 import sqlite3
 import time
 
 import httpx
 import pytest
 
-from scripts.perf_chat import metrics, observe, percentiles, race_group, StreamFailure, verify_group, verify_sessions
+from scripts.perf_chat import metrics, observe, percentiles, race_group, race_stage, StreamFailure, verify_group, verify_sessions
 
 
 class Fragments(httpx.AsyncByteStream):
@@ -126,3 +127,31 @@ async def test_same_operation_refund_uses_issued_preview(refund_client):
         tickets = (await session.scalars(select(Ticket.ticket_no))).all()
     assert tickets == [rows[0]["ticket_no"]]
     assert verify_group(rows, len(tickets)) == []
+
+
+@pytest.mark.parametrize("kind,items", [
+    ("ticket_form", None),
+    ("ticket_form", {"type": "create_ticket"}),
+    ("ticket_form", [None]),
+    ("ticket_form", [{}]),
+    ("ticket_form", [{"type": "create_ticket", "operation_id": "op"}]),
+    ("ticket_form", [{"type": "create_ticket", "draft": {"description": "损坏", "ticket_type": "售后"}}]),
+    ("ticket_form", [{"type": "create_ticket", "operation_id": "op", "draft": []}]),
+    ("ticket_form", [{"type": "create_ticket", "operation_id": "op", "draft": {"user_id": "other"}}]),
+    ("refund", [{"type": "refund_form", "draft": "bad"}]),
+    ("refund", [{"type": "refund_form", "draft": {}}]),
+])
+async def test_malformed_card_preserves_groups(tmp_path, kind, items):
+    def respond(request):
+        assert request.url.path == "/api/chat"
+        actions = json.dumps({"event": "actions", "items": items})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text='data: {"delta":"ok"}\n\n' + f"data: {actions}\n\n"
+                                   'data: {"event":"done","conversation_id":1}\n\ndata: [DONE]\n\n')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://test") as client:
+        result = await race_stage(client, None, tmp_path, kind, 3, 2)
+    assert result["groups"] == 2 and result["passed"] == 0 and result["errors"] == {"prepare_failure": 2}
+    assert result["planned"] == 6 and result["submitted"] == 0
+    groups = (tmp_path / "races.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(groups) == 2 and all(json.loads(g)["steps"][0]["error"] for g in groups)

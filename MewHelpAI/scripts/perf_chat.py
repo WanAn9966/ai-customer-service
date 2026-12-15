@@ -19,7 +19,9 @@ from uuid import uuid4
 
 import httpx
 from httpx_sse import EventSource, SSEError
+from pydantic import ValidationError
 
+from app.schemas.actions import CreateTicketRequest, RefundPreviewRequest
 from scripts.eval_quality import DATASET, ROOT, lines, write
 
 CASES = {"S1": "chat", "K2": "knowledge", "B8": "cancel"}
@@ -158,15 +160,33 @@ async def race_group(client: httpx.AsyncClient, kind: str, concurrency: int) -> 
                 return steps
     else:
         action = "create_ticket" if kind == "ticket_form" else "refund_form"
-        cards = [a for a in chat.get("actions", []) if a["type"] == action]
-        if len(cards) != 1:
-            steps[0]["error"] = "missing_card"
+        actions = chat.get("actions")
+        if not isinstance(actions, list) or not all(
+                isinstance(a, dict) and isinstance(a.get("type"), str) for a in actions):
+            steps[0]["error"] = "invalid_actions"
+            return steps
+        cards = [a for a in actions if a["type"] == action]
+        if len(cards) != 1 or not isinstance(cards[0].get("draft"), dict):
+            steps[0]["error"] = "invalid_card"
             return steps
         card, = cards
         draft = card["draft"]
+        if kind == "ticket_form" and set(draft) != {"description", "ticket_type"}:
+            steps[0]["error"] = "invalid_draft"
+            return steps
+        try:
+            if kind == "ticket_form":
+                body = CreateTicketRequest(**identity, operation_id=card.get("operation_id"), **draft).model_dump()
+            else:
+                refund = RefundPreviewRequest.model_validate(draft)
+                if refund.user_id != user or refund.conversation_id != chat["cid"]:
+                    steps[0]["error"] = "wrong_conversation"
+                    return steps
+        except ValidationError:
+            steps[0]["error"] = "invalid_card"
+            return steps
         if kind == "ticket_form":
             path = "/api/actions/create-ticket"
-            body = dict(identity, operation_id=card["operation_id"], **draft)
         else:
             path = "/api/actions/create-refund"
             preview = await request(client, "/api/actions/refund-preview", draft, "preview", timeout)
@@ -277,6 +297,8 @@ async def stage(client, db, label, vus, count, cases, timeout, dest):
 
 
 def check_race(db, kind, steps, rows, concurrency):
+    if not rows:
+        return ["prepare_failure"]
     if len(rows) != concurrency:
         return ["missing_response"]
     cid = steps[0]["cid"]
