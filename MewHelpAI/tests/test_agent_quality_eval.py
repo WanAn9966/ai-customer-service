@@ -60,6 +60,25 @@ def test_false_receipt_and_missing_audit():
     assert set(grade(step, obs)) == {"false_receipt", "missing_receipt", "tool:create_ticket"}
 
 
+def test_refund_description_only_checks_order_and_reason():
+    step = {"action": "refund", "value": {"order_id": "1001", "reason": "质量问题",
+            "confirmed": True, "operation_id": "internal"}, "expect": {"tickets": 1}}
+    obs = observed()
+    obs["tickets"] = [{"ticket_no": "T123456789", "ticket_type": "退款", "description": "1001 质量问题"}]
+    assert grade(step, obs) == []
+
+
+def test_after_sales_never_offers_refund_form():
+    step = next(c for c in lines(DATASET) if c["id"] == "R5")["steps"][0]
+    obs = observed()
+    obs["state"].update(route="after_sales", order_id="1001", intent="售后",
+                        trace={"retrieve_policy": {"hits": 1}})
+    obs["citations"] = [{"key": "returns.exchange"}]
+    assert grade(step, obs) == []
+    obs["actions"] = [{"type": "refund_form"}]
+    assert "unexpected_form" in grade(step, obs)
+
+
 def test_order_tool_must_match_this_turn_and_arguments():
     obs = observed()
     step = {"action": "chat", "expect": {"tickets": 0, "tools": [

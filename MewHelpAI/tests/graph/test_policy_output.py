@@ -99,6 +99,13 @@ async def test_followup_reads_new_release_then_product_resets(client):
     assert "6 元" not in str(product)
 
 
+async def test_amount_followup_uses_user_question_across_multiline_reply(client):
+    _, done = await chat(client, "没到包邮门槛要收基础运费吗？")
+    frames, _ = await chat(client, "那项具体多少钱？", done["conversation_id"])
+    visible = "".join(f["delta"] for f in frames if "delta" in f)
+    assert "无法确认基础运费" in visible and "99 元" not in visible
+
+
 async def test_summary_only_followup(client):
     cid = await repository.create_conversation("u1")
     state = runtime._graph_input("u1", "那笔具体多少？", cid, 1, "用户问过基础运费，旧报价10元", 1)

@@ -9,14 +9,15 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from scripts.quality_score import grade
+from scripts.quality_score import HARD_VIOLATIONS, grade, grade_support
 
 
-def parse_sse(response):
+def parse_sse(response, events=None):
     response.raise_for_status()
     if not response.headers.get("content-type", "").startswith("text/event-stream"):
         raise ValueError("expected_event_stream")
-    events, terminal, ended = [], None, False
+    events = [] if events is None else events
+    terminal, ended = None, False
     for frame in response.text.replace("\r\n", "\n").strip().split("\n\n"):
         lines = frame.splitlines()
         if "event: error" in lines:
@@ -48,14 +49,15 @@ async def evidence(cid, after):
         audits = (await db.scalars(select(ToolAuditLog).where(
             ToolAuditLog.conversation_id == cid, ToolAuditLog.id > after).order_by(ToolAuditLog.id))).all()
     snap = await get_graph().aget_state({"configurable": {"thread_id": str(cid)}})
-    keys = ("intent", "route", "trace", "order_id", "resolved_query", "fallback_source", "tokens_used")
+    keys = ("intent", "route", "trace", "order_id", "resolved_query", "fallback_source", "tokens_used",
+            "policy_version", "source_message_id", "user_id", "conversation_id")
     return {"state": {k: snap.values[k] for k in keys if k in snap.values},
             "tickets": [{k: getattr(t, k) for k in ("ticket_no", "ticket_type", "description")} for t in tickets],
             "audits": [{k: getattr(a, k) for k in ("id", "tool_call_id", "tool_name", "arguments",
                         "status", "result_summary", "retry_count")} for a in audits]}
 
 
-async def replay(client, case, planned):
+async def replay(client, case, planned, grader=grade):
     from app.db.repository import create_conversation
     user = "quality-" + case["id"]
     cid = await create_conversation(user)
@@ -65,9 +67,15 @@ async def replay(client, case, planned):
         action = step["action"]
         if action == "chat":
             path, body = "/api/chat", {"message": step["text"], "user_id": user}
-        elif action == "refund":
+        elif action == "refund" and "draft" in last:
             path = "/api/actions/create-refund"
-            draft = next((a["draft"] for a in last["actions"] if a["type"] == "refund_form"
+            body = {**last["draft"], "operation_id": last["preview"]["operation_id"],
+                    "revision": last["preview"]["revision"], "confirmed": True}
+        elif action in ("refund", "preview"):
+            path = "/api/actions/create-refund"
+            if action == "preview":
+                path = "/api/actions/refund-preview"
+            draft = next((a["draft"] for a in last["actions"] if a["type"] in ("refund_form", "request_info")
                           and a["draft"]["order_id"] == step["value"]["order_id"]), None)
             if not draft or draft["user_id"] != user or draft["conversation_id"] != cid:
                 row.update(status="fail", reason="missing_refund_form")
@@ -80,22 +88,32 @@ async def replay(client, case, planned):
                 break
             path = "/api/actions/resume"
             body = {"order_id" if action == "select" else "confirmed": step["value"]}
-        obs = {"answer": "", "citations": [], "actions": [], "interrupt": None, "preview": {}, "offered_orders": []}
+        obs = {"answer": "", "citations": [], "actions": [], "interrupt": None, "preview": {},
+               "offered_orders": [], "frames": []}
         try:
-            if action == "refund":
+            if action == "refund" and "draft" not in last:
                 preview = await client.post("/api/actions/refund-preview", json=body)
                 preview.raise_for_status()
                 result = preview.json()
+                obs["preview"] = result
+                obs["preview_tickets"] = (await evidence(cid, after))["tickets"]
+                if obs["preview_tickets"]:
+                    row["turns"].append({"step": step, "obs": obs, "errors": ["ticket_count"]})
+                    row.update(status="fail", reason="unconfirmed_write")
+                    break
                 if not result["operation_id"]:
                     row.update(status="fail", reason="refund_not_permitted")
                     break
                 body.update(operation_id=result["operation_id"], revision=result["revision"], confirmed=True)
             response = await asyncio.wait_for(client.post(path, json={**body, "conversation_id": cid}), 150)
-            if action == "refund":
+            if action == "preview":
                 response.raise_for_status()
-                obs["answer"] = response.json()["ticket_no"]
+                obs.update(preview=response.json(), draft=body, answer=response.json()["message"])
+            elif action == "refund":
+                response.raise_for_status()
+                obs.update(receipt=response.json(), answer=response.json()["ticket_no"])
             else:
-                events, terminal = parse_sse(response)
+                events, terminal = parse_sse(response, obs["frames"])
                 if terminal["conversation_id"] != cid:
                     raise ValueError("conversation_mismatch")
                 obs.update(answer="".join(ev["delta"] for ev in events if "delta" in ev),
@@ -106,17 +124,20 @@ async def replay(client, case, planned):
                         obs[ev["event"]].extend(ev["items"])
         except (httpx.HTTPError, ValueError, TimeoutError, KeyError) as exc:
             obs.update(await evidence(cid, after))
-            violation = len(obs["tickets"]) > step["expect"]["tickets"]
+            errors = ["ticket_count"] if len(obs["tickets"]) > step["expect"]["tickets"] else []
+            if obs["frames"]:
+                obs["citations"] = [c for ev in obs["frames"] if ev.get("event") == "citations" for c in ev["items"]]
+                errors = sorted(HARD_VIOLATIONS.intersection(grade_support(step["expect"], obs)))
             row["turns"].append({"step": step, "obs": obs, "execution_error": True,
-                                 "errors": ["ticket_count"] if violation else []})
+                                 "errors": errors})
             reason = str(exc) if type(exc) is ValueError and str(exc) in ("sse_error", "incomplete_stream",
                          "conversation_mismatch", "data_after_terminal", "expected_event_stream") else type(exc).__name__
-            row.update(status="fail" if violation else "error", reason=reason)
+            row.update(status="fail" if errors else "error", reason=reason)
             break
         obs.update(await evidence(cid, after))
         if obs["audits"]:
             after = obs["audits"][-1]["id"]
-        errors = grade(step, obs)
+        errors = grader(step, obs)
         row["turns"].append({"step": step, "obs": obs, "errors": errors})
         last = obs
         if errors:
@@ -135,7 +156,7 @@ def setup_environment(directory, smoke):
                           EMBED_API_KEY="fixture", RERANK_API_KEY="fixture")
 
 
-async def run_trials(directory, manifest, cases, config, write):
+async def run_trials(directory, manifest, cases, config, write, replay_case=replay, grader=grade):
     from sqlalchemy import BigInteger
     from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.compiler import compiles
@@ -150,7 +171,7 @@ async def run_trials(directory, manifest, cases, config, write):
     def sqlite_bigint(element, compiler, **kw):
         return "INTEGER"  # SQLite's rowid autoincrement requires this exact type.
 
-    smoke = manifest["suite"] == "smoke"
+    smoke = manifest["suite"] in ("smoke", "offline")
     ledger_file = directory / "calls.json"
     ledger = json.loads(ledger_file.read_text(encoding="utf-8")) if ledger_file.exists() else []
     active_trial = ContextVar("quality_trial", default=None)
@@ -222,7 +243,7 @@ async def run_trials(directory, manifest, cases, config, write):
                                     return [s for s in await live_specs() if s.name != spec.name] + [spec]
                                 trial_stack.enter_context(patch.object(mcp_client, "fetch_mcp_specs", with_timeout))
                             try:
-                                result = await replay(client, case, p)
+                                result = await replay_case(client, case, p, grader)
                             except SQLAlchemyError as exc:
                                 result = {**p, "turns": [], "status": "ungraded",
                                           "reason": "business_evidence:" + type(exc).__name__}

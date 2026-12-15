@@ -71,14 +71,12 @@ def topics(raw: str, resolved: str) -> set[str]:
 def policy_input(raw: str, resolved: str, history: str = "") -> dict:
     keys = topics(raw, resolved)
     if not keys and re.search(_FOLLOWUP, raw) and not re.search(r"型号|商品|尺寸|价格|[A-Za-z]-", raw):
-        for line in reversed(history.splitlines()):
-            keys = topics(line, "")
-            if keys:
-                if "shipping.base" in keys and "门槛" not in raw:
-                    keys.discard("shipping.threshold")
-                break
-            if line.startswith("用户:"):
-                break
+        # 一次答复可能分行解释多项费用，末行不一定是用户所问的那一项。
+        previous = history.rsplit("用户:", 1)[-1]
+        question, _, reply = previous.partition("客服:")
+        keys = topics(question, "") or topics(reply, "")
+        if "shipping.base" in keys and "门槛" not in raw:
+            keys.discard("shipping.threshold")
     if not keys:
         return {}
     text = raw if raw == resolved else raw + "\n" + resolved

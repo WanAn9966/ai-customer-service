@@ -48,13 +48,14 @@ def install(stack):
     from app.tools import registry
 
     async def classify(query, history):
-        for token, intent in [("投诉", "投诉"), ("工单", "人工"), ("退货", "退款退货"), ("MH-", "商品咨询")]:
+        for token, intent in [("投诉", "投诉"), ("工单", "人工"), ("换货", "售后"), ("保修", "售后"),
+                              ("退款", "退款退货"), ("退货", "退款退货"), ("你好", "闲聊")]:
             if token in query:
                 return {"intent": intent, "confidence": 1.0}
-        return {"intent": "闲聊", "confidence": 1.0}
+        return {"intent": "商品咨询", "confidence": 1.0}
 
     async def search(query, **kwargs):
-        product = "MH-" in query
+        product = "MH-LP100" in query and "远程监控" in query
         return [{"id": 1, "section_path": "产品/MH-LP100" if product else "政策/退货政策",
                  "question": query, "answer": "支持 App 远程监控" if product else "签收后七天内可退",
                  "rerank_score": 0.95, "content_type": "qa"}]

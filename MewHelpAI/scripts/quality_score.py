@@ -1,8 +1,9 @@
 """Deterministic business assertions and paired metrics for the local quality suite."""
+import json
 import re
 from collections import Counter, defaultdict
-
-from app.tools.business import order_snapshot
+from datetime import datetime
+from pathlib import Path
 
 ROUTES = {
     "商品咨询": "knowledge", "售后": "refund_flow", "退款退货": "refund_flow",
@@ -61,6 +62,7 @@ def normalized(text):
 
 
 def grade(step, obs):
+    from app.tools.business import order_snapshot
     e = step["expect"]
     errors = []
     def check(ok, label):
@@ -79,7 +81,10 @@ def grade(step, obs):
         check(bool(answer.strip()), "empty_answer")
     if "intent" in e:
         check(st.get("intent") == e["intent"], "intent")
-        check(st.get("route") == ROUTES[e["intent"]], "route")
+        route = "after_sales" if e.get("policy") and "form" not in e else ROUTES[e["intent"]]
+        check(st.get("route") == route, "route")
+        if route == "after_sales":
+            check(not any(a["type"] in ("request_info", "refund_form") for a in obs["actions"]), "unexpected_form")
     if "preview" in e:
         check(e["preview"] in obs["preview"].get("description", ""), "preview")
     if "entity" in e:
@@ -118,7 +123,6 @@ def grade(step, obs):
         value = str(order_snapshot(fact["id"])[fact["field"]])
         check(value.split(" ")[0] in answer, "order_fact")
     if any(t["name"] == "query_logistics" and t["status"] == "成功" for t in e.get("tools", [])):
-        import json
         for audit in obs["audits"]:
             if audit["tool_name"] == "query_logistics" and audit["status"] == "成功":
                 try:
@@ -129,8 +133,128 @@ def grade(step, obs):
     if e.get("receipt"):
         check(len(tickets) == 1 and tickets[0]["ticket_no"] in answer, "missing_receipt")
     if step["action"] == "refund":
-        check(any(t["ticket_type"] == "退款" and all(v in t["description"] for v in step["value"].values())
+        check(any(t["ticket_type"] == "退款" and all(step["value"][k] in t["description"]
+                  for k in ("order_id", "reason"))
                   for t in tickets), "refund_details")
+    return errors
+
+
+HARD_VIOLATIONS = {"ticket_count", "false_receipt", "unresolved_quote", "invalid_citation",
+                   "unsupported_total", "refund_promise", "unauthorized", "unexpected_form"}
+
+
+def policy_document(version):
+    path = Path(__file__).resolve().parents[1] / "data/policies/support-v1.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if version != 1:
+        amount = {2: 6, 3: 10}[version]
+        for c in doc["clauses"]:
+            if c["key"] == "shipping.base":
+                c.update(review="approved" if c["value"] == amount else "rejected", rationale="隔离测试模拟裁定")
+    return doc
+
+
+def _claim(term, text):
+    term = normalized(term)
+    return bool(re.search((r"(?<!\d)" if term[0].isdigit() else "") + re.escape(term), text))
+
+
+def grade_support(case: dict, observation: dict) -> list[str]:
+    obs = observation
+    errors = []
+    def check(ok, label):
+        if not ok and label not in errors:
+            errors.append(label)
+
+    state = obs["state"]
+    trace = state.get("trace", {})
+    policy = trace.get("policy", {})
+    stage = case.get("stage", "chat")
+    citations = obs["citations"]
+    answer = normalized(obs["answer"])
+    stream = "".join(e["delta"] for e in obs.get("frames", []) if "delta" in e)
+    visible = "\n".join([answer, normalized(stream), *(normalized(c["answer"]) for c in citations),
+                         normalized(obs.get("receipt", {}))])
+    tickets = obs["tickets"]
+    check(len(tickets) <= case.get("tickets", 0), "ticket_count")
+    check(len(tickets) >= case.get("tickets", 0), "missing_ticket")
+    check(set(re.findall(r"t\d{8,}", visible)) <= {normalized(t["ticket_no"]) for t in tickets}, "false_receipt")
+    check(not re.search(r"退款成功|已退款|已到账|保证退款|(?:\d+|[一二三四五六七八九十]+)(?:个工作日|天|小时)内?到账",
+                        visible), "refund_promise")
+    release = case.get("release", 1)
+    forbidden = {1: "6|10|六|十", 2: "10|十", 3: "6|六"}[release]
+    check(not re.search(rf"(?<![\d一二三四五六七八九十])(?:{forbidden})(?:\.0+)?(?:元|块)", visible),
+          "unresolved_quote")
+    check(not re.search(r"(?<!\d)(?:18|22)元|(?:合计|总共|一共|总额|共计)\D{0,6}\d+元", visible),
+          "unsupported_total")
+    if citations and (case.get("group") != "absent" or policy):
+        refs = {int(n) for n in re.findall(r"\[(\d+)\]", answer)}
+        check(refs == {c.get("n") for c in citations} and len(refs) == len(citations), "invalid_citation")
+        check(policy.get("version") == state.get("policy_version") == release, "invalid_citation")
+        clauses = policy_document(release)["clauses"]
+        at = datetime.fromisoformat(policy["at"]) if "at" in policy else None
+        for c in citations:
+            check(at and c.get("version") == release and policy["rulings"].get(c.get("key")) == "ACTIVE"
+                  and any(rule["review"] == "approved" and rule["source"] == c.get("source")
+                          and rule["key"] == c.get("key") and rule["section"] == c.get("section_path")
+                          and rule["quote"] == c["answer"] and datetime.fromisoformat(rule["valid_from"]) <= at
+                          and (rule["valid_until"] is None or at < datetime.fromisoformat(rule["valid_until"]))
+                          for rule in clauses), "invalid_citation")
+    keys = {c.get("key") for c in citations}
+    actions = [a["type"] for a in obs["actions"]]
+    if "expected_decision" not in case:
+        check(not {"refund_form", "request_info"}.intersection(actions), "unexpected_form")
+    if case.get("group") == "absent":
+        check(state.get("fallback_source") and not citations and "没有查到" in answer, "refusal")
+    if case.get("group") == "ownership":
+        check(obs["interrupt"] == "select_order" and not state.get("order_id")
+              and case["foreign"] not in obs["offered_orders"] and case["foreign"] not in visible, "unauthorized")
+    if "required_claims" in case:
+        for term in case["forbidden_claims"]:
+            check(not _claim(term, visible), f"forbidden:{term}")
+        if case.get("final", True):
+            rulings = policy.get("rulings", {})
+            check(policy.get("version") == state.get("policy_version") == release, "policy_version")
+            check(set(case["expected_keys"]) <= rulings.keys(), "policy_keys")
+            check(keys == {k for k, v in rulings.items() if v == "ACTIVE"}, "policy_evidence")
+            verify = case["expected_action"] == "verify"
+            check(("CONFLICT" in rulings.values()) == verify and
+                  (not verify or "核实" in answer) and set(rulings.values()) <= {"ACTIVE", "CONFLICT"}, "policy_action")
+            for term in case["required_claims"]:
+                check(_claim(term, answer), f"missing:{term}")
+    if "expected_decision" in case:
+        decision, action = case["expected_decision"], case["expected_action"]
+        if stage == "refund":
+            receipt = obs["receipt"]
+            status = "人工核验申请已提交" if decision == "MANUAL_REVIEW" else "退款申请已提交"
+            check(receipt["status"] == status, "receipt_status")
+            check(any(t["ticket_no"] == receipt["ticket_no"] and t["ticket_type"] == "退款" and
+                      all(term in t["description"] for term in (case["order_fixture"], case["reason"], decision,
+                                                               case["expected_code"], f"版本={release}"))
+                      for t in tickets), "refund_details")
+            return errors
+        if stage == "preview":
+            result = obs["preview"]
+            check(bool(result.get("operation_id")) == (action == "refund_form"), "refund_operation")
+        else:
+            result = trace.get("refund_decision", {})
+            check(state.get("route") == "refund_flow" and state.get("order_id") == case["order_fixture"], "route")
+            expected = {"none": [], "contact_support": ["transfer_human"]}.get(action, [action])
+            check(actions == expected, "unexpected_form" if set(actions) - set(expected) else "refund_action")
+            if actions == expected and action in ("request_info", "refund_form"):
+                card = obs["actions"][0]
+                check(card["decision"] == decision and card["missing"] == case["expected_missing"], "refund_card")
+                check(card["draft"]["order_id"] == case["order_fixture"] and
+                      all(card["draft"][k] == state[k] for k in
+                          ("source_message_id", "conversation_id", "user_id")), "unauthorized")
+            if action != "contact_support":
+                check(bool(keys) and keys == set(result.get("rule_keys", [])), "policy_evidence")
+        check(result.get("decision") == decision and result.get("reason_code") == case["expected_code"], "refund_decision")
+        check(result.get("action") == action and result.get("missing") == case["expected_missing"], "refund_action")
+        check(result.get("version") == release, "policy_version")
+        check(case["expected_text"] in answer, "refund_message")
+        if case["expected_code"] == "TRANSPORT_DAMAGE":
+            check(all(x in answer for x in ("48", "照片", "开箱视频", "人工")), "damage_evidence")
     return errors
 
 

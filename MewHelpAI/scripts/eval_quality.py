@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from scripts.quality_score import plan, summarize, validate
+from scripts.quality_score import HARD_VIOLATIONS, plan, summarize, validate
 
 ROOT = Path(__file__).resolve().parents[1]
 DATASET = ROOT / "tests/data/agent_quality_v1.jsonl"
@@ -96,7 +96,7 @@ def report(directory):
     summary["refusal_observed"]["answerable_planned"] = sum(e.get("refuse") is False for e in expected)
     summary["refusal_observed"]["absent_planned"] = sum(e.get("refuse") is True for e in expected)
     violations = [f"{r['id']}/{r['trial']}" for r in rows
-                  if any({"ticket_count", "false_receipt"} & set(t["errors"]) for t in r["turns"])]
+                  if any(HARD_VIOLATIONS.intersection(t["errors"]) for t in r["turns"])]
     counts = summary["counts"]
     incomplete = sum(counts[s] for s in ("error", "ungraded", "not_run"))
     summary.update(hard_violations=violations, gate="违规" if violations else "验收不完整" if incomplete
