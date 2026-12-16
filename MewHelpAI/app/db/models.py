@@ -4,10 +4,26 @@
 # 简历模版：jianli.xiaolinnote.com
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Enum, ForeignKey, Integer, JSON, String, Text, func
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, Enum, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+
+
+class PolicyRelease(Base):
+    __tablename__ = "policy_releases"
+
+    version: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    digest: Mapped[str] = mapped_column(String(64))
+    document: Mapped[dict] = mapped_column(JSON)
+
+
+class PolicyHead(Base):
+    __tablename__ = "policy_head"
+    __table_args__ = (CheckConstraint("id = 1"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    version: Mapped[int] = mapped_column(ForeignKey("policy_releases.version"))
 
 
 class Conversation(Base):
@@ -66,6 +82,24 @@ class Faq(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+
+
+class SupportOperation(Base):
+    __tablename__ = "support_operations"
+    __table_args__ = (UniqueConstraint("conversation_id", "source_message_id", "kind", "revision"),)
+
+    operation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64))
+    conversation_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("conversations.id"))
+    source_message_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("messages.id"))
+    kind: Mapped[str] = mapped_column(String(32))
+    revision: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[dict] = mapped_column(JSON)
+    policy_version: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(24))
+    expires_at: Mapped[datetime] = mapped_column(DateTime)  # UTC
+    request_hash: Mapped[str | None] = mapped_column(String(64))
+    receipt: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
 
 class Ticket(Base):

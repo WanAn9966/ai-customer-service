@@ -20,3 +20,6 @@ data/ch10/*
 # 运行日志:后台页发起的作业与 dev.sh 启动日志,本地产物不入库
 data/*.log
 data/ch04/*.log
+/data/quality_eval/
+/data/perf_runs/
+/data/ch04/reports/rag_rankings.jsonl

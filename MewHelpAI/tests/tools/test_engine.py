@@ -3,6 +3,7 @@
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
 import asyncio
+from dataclasses import replace
 
 import pytest
 
@@ -78,7 +79,7 @@ async def test_write_confirmed_executes_and_not_retried(audits):
     spec = _spec("create_ticket", permission="write", tool=_tool(flaky, "create_ticket"),
                  schema=TICKET_SCHEMA)
     run = await engine.execute_tool_call({"name": "create_ticket", "args": {"description": "x"}, "id": "c1"},
-                                         1, {"create_ticket": spec}, confirmed=True)
+                                         1, {"create_ticket": spec}, confirmed=True, user_id="u", operation_id="op")
     assert run.ok is False and calls["n"] == 1 and run.retry_count == 0   # 写操作恒不重试
 
 
@@ -245,8 +246,27 @@ async def test_inject_conversation_after_validation(audits):
     spec = _spec("create_ticket", permission="write", tool=_tool(ok, "create_ticket"),
                  schema=schema, inject=True)
     run = await engine.execute_tool_call({"name": "create_ticket", "args": {"description": "x"}, "id": "c1"},
-                                         7, {"create_ticket": spec}, confirmed=True)
+                                         7, {"create_ticket": spec}, confirmed=True, user_id="u", operation_id="op")
     assert run.ok is True and seen.get("conversation_id") == 7   # 校验后注入,schema 不含它也不冲突
+
+
+async def test_ticket_uses_only_trusted_ids(audits):
+    from app.tools.registry import get_builtin_spec
+
+    spec = get_builtin_spec("create_ticket")
+    seen = {}
+
+    async def record(args):
+        seen.update(args)
+        return {"ticket_no": "T1"}
+
+    specs = {"create_ticket": replace(spec, tool=_tool(record, "create_ticket"))}
+    call = {"name": "create_ticket", "id": "tc", "args": {"description": "损坏", "ticket_type": "售后",
+            "conversation_id": 99, "user_id": "forged", "operation_id": "forged"}}
+    denied = await engine.execute_tool_call(call, 1, specs, confirmed=True, user_id="u")
+    assert denied.status == "权限拒绝" and not seen
+    run = await engine.execute_tool_call(call, 1, specs, confirmed=True, user_id="u", operation_id="op")
+    assert run.ok and seen == dict(call["args"], user_id="u", conversation_id=1, operation_id="op")
 
 
 async def test_inject_user_id_after_validation(audits):

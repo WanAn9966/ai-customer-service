@@ -26,6 +26,8 @@ class ConversationState(TypedDict, total=False):
     layer1_from_msg_id: int   # 层1(原文)起点,此 id 之前渲染成半压形态
     user_id: str
     conversation_id: int
+    source_message_id: int
+    operation_id: str | None
     intent: str            # 九类之一(ch08 增「人工」)
     resolved_query: str    # 指代消解+改写后的完整问句(下游检索/判意图都用它)
     intent_confidence: float  # 意图 JSON 的 confidence(0-1)
@@ -33,6 +35,9 @@ class ConversationState(TypedDict, total=False):
     order_data: dict       # refund_flow:query_order 查到的订单数据
     route: str             # knowledge | business | complaint | chitchat
     evidence: str          # 知识路编号证据文本
+    policy_version: int | None
+    policy_keys: list[str]
+    policy_facts: dict
     citations: list        # 引用 chunk(前端可点)
     evidence_strong: bool  # 生成前证据闸信号
     evidence_confidence: float  # ch09 正式置信度闸:四信号加权总分(0-1)

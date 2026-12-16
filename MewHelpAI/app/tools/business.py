@@ -6,6 +6,28 @@
 ch08 起工具实现迁至 app/tools/builtin/(注册即定义),本模块只留被 graph 节点
 (fetch_order)与 builtin 工具共用的快照函数,不再定义任何 @tool。"""
 import random
+from datetime import datetime
+
+from app.core.refund import RefundFacts
+
+
+def refund_facts(order: dict, declared: dict) -> RefundFacts:
+    """订单字段只读服务端快照，不从品名或用户自述推断。"""
+    signed_at = order.get("signed_at")
+    if isinstance(signed_at, str):
+        try:
+            signed_at = datetime.fromisoformat(signed_at)
+        except ValueError:
+            signed_at = None  # 快照时间不可用，转人工核验
+    if not isinstance(signed_at, datetime) or signed_at.utcoffset() is None:
+        signed_at = None
+    return RefundFacts(
+        order_id=order["order_id"], status=order["status"], signed_at=signed_at,
+        category=order.get("category"), excluded=order.get("excluded"),
+        intact=declared.get("intact"), resalable=declared.get("resalable"),
+        opened=declared.get("opened"), damaged=declared.get("damaged"),
+        detail=declared.get("detail"), manual_requested=declared.get("manual_requested"),
+    )
 
 
 def order_snapshot(order_id: str) -> dict:

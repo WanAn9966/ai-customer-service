@@ -5,6 +5,7 @@
 import json
 import logging
 import re
+from datetime import timedelta
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import interrupt
@@ -19,9 +20,11 @@ from app.core.llm import get_chat_model
 from app.core.observability import tag_intent
 from app.core.prompts import (
     AGENT_SYSTEM, COMPLAINT_REPLY_TEXT, FALLBACK_REPLY_TEXT,
-    REFUND_JUDGE_HINT, SCRIPT_REPLY_CHITCHAT, SCRIPT_REPLY_OTHER,
+    SCRIPT_REPLY_CHITCHAT, SCRIPT_REPLY_OTHER,
 )
-from app.db import repository
+from app.db import operations, repository
+from app.graph.policy_answer import ordinary_hits, policy_input
+from app.graph.refund import wants_refund
 from app.graph.routing import INTENT_TO_ROUTE
 from app.tools import business, engine, registry
 
@@ -73,41 +76,35 @@ async def fetch_order(state) -> dict:
     归属校验放在这里而不是只放在工具里:退款子流程是确定性节点,不经 agent_tools,
     工具那道校验够不着。用户随口报的号、resume 端点回传的号,都得过同一道判断。"""
     uid = state.get("user_id", "")
-    oid = state.get("order_id") or _extract_order_id(
-        state.get("resolved_query") or _user_text(state))
+    oid = state.get("order_id") or _extract_order_id(_user_text(state)) or _extract_order_id(
+        state.get("resolved_query"))
     while not business.owns_order(uid, str(oid or "")):
         orders = business.list_user_orders(uid)                        # 只读,可安全重跑
-        oid = interrupt({"type": "select_order", "orders": orders})    # resume 回填订单号
+        oid = interrupt({"type": "select_order", "orders": orders,
+                         "expires_at": (operations.now() + timedelta(minutes=30)).isoformat()})
     data = business.order_snapshot(oid)
     return {"order_id": oid, "order_data": data,
             "trace": {"fetch_order": {"order_id": oid}}}
 
 
 async def retrieve_policy(state) -> dict:
-    """退款子流程强制检索政策:Query 扩写 3 条 → 多 query 各检索一次 → 按 chunk id 去重合并
-    (保留每 id 最高分)→ 按分降序拼编号证据。产出注入 main_agent 作「能不能退」的判据(README L194:
-    不让模型凭记忆答)。库里知识一份,扩写只在检索侧现查现用。"""
-    base = state.get("resolved_query") or _user_text(state)
-    od = state.get("order_data") or {}
-    seed = f"{base} {od.get('status', '')}".strip()
+    """选单后只保留检索计数，政策原句统一由后续节点读取当前发布版。"""
+    raw = _user_text(state)
+    query = state.get("resolved_query") or raw
+    seed = f"{query} {state['order_data'].get('status', '')}".strip()
     queries = await query_understanding.expand_queries(seed)
-
-    merged: dict = {}                       # chunk id -> 最高分 hit
+    ids = set()
     for q in queries:
-        for h in await retrieval.search_knowledge(q, strategy="hybrid_rerank", bm25_text=q):
-            cur = merged.get(h["id"])
-            if cur is None or h["rerank_score"] > cur["rerank_score"]:
-                merged[h["id"]] = h
-    ranked = sorted(merged.values(), key=lambda h: h["rerank_score"], reverse=True)
-    arranged = retrieval.arrange_head_tail(ranked)
-    citations = [
-        {"n": i + 1, "id": h["id"], "section_path": h["section_path"],
-         "question": h["question"], "answer": h["answer"], "content_type": h["content_type"]}
-        for i, h in enumerate(arranged)
-    ]
-    evidence = "\n".join(f"[{c['n']}] {c['question']}: {c['answer']}" for c in citations)
-    return {"evidence": evidence, "citations": citations,
-            "trace": {"retrieve_policy": {"queries": queries, "hits": len(ranked)}}}
+        hits = await retrieval.search_knowledge(q, strategy="hybrid_rerank", bm25_text=q)
+        ids.update(h["id"] for h in hits)
+    inputs = policy_input(raw, query)
+    keys = set(inputs.get("policy_keys", []))
+    if state.get("route") == "after_sales":
+        keys = set(state["policy_keys"])
+    else:
+        keys.update(("returns.window", "returns.exclusions"))
+    return {"policy_keys": sorted(keys), "policy_facts": inputs.get("policy_facts", {}),
+            "trace": {"retrieve_policy": {"queries": queries, "hits": len(ids)}}}
 
 
 async def script_reply(state) -> dict:
@@ -120,12 +117,15 @@ async def script_reply(state) -> dict:
 
 async def complaint_reply(state) -> dict:
     """投诉:安抚话术 + 转人工/建工单两个可选项(后端不执行,交前端自选)。"""
+    uid, cid, source = state["user_id"], state["conversation_id"], state["source_message_id"]
+    op = await operations.issue(uid, cid, source, "ticket_form", {})
     actions = [
         {"type": "transfer_human"},
-        {"type": "create_ticket",
+        {"type": "create_ticket", "user_id": uid, "conversation_id": cid,
+         "source_message_id": source, "operation_id": op,
          "draft": {"description": _user_text(state), "ticket_type": "投诉"}},
     ]
-    return {"answer": COMPLAINT_REPLY, "suggested_actions": actions,
+    return {"answer": COMPLAINT_REPLY, "suggested_actions": actions, "operation_id": op,
             "trace": {"route": "complaint"}}
 
 
@@ -168,30 +168,65 @@ async def resolve_reference(state) -> dict:
 
 async def classify_intent(state) -> dict:
     """意图四件套:八类 + confidence + 「其他」兜底。吃 resolved_query(空则回落原话)+ 最近历史
-    判当前意图(应对物流→退款→物流漂移)。把归属出口 route 落进 State(供 _agent_messages 判注入、
-    log 留痕;route_by_intent 条件边按同一 INTENT_TO_ROUTE 分流,单一来源不漂移)。"""
+    判当前意图。政策咨询走知识路，申请退款仍须选单。"""
     query = state.get("resolved_query") or _user_text(state)
-    r = await intent_mod.classify(query, _history_text(state))
+    history = _history_text(state)
+    r = await intent_mod.classify(query, history)
     intent, conf = r["intent"], r["confidence"]
     route = INTENT_TO_ROUTE.get(intent, "business")
+    raw = _user_text(state)
+    inputs = {} if intent in ("投诉", "人工") else policy_input(raw, query, history)
+    order_id = _extract_order_id(raw) or _extract_order_id(query)
+    service = re.search(r"(?<!退)换货|换新|保修|维修|质保", raw)
+    if service and intent not in ("投诉", "人工"):
+        key = "returns.exchange" if service[0] in ("换货", "换新") else "returns.warranty"
+        inputs["policy_keys"] = sorted({key, *inputs.get("policy_keys", [])})
+        inputs.setdefault("policy_facts", {})
+        route = "after_sales" if order_id else "knowledge"
+    elif route == "refund_flow" and not wants_refund(raw):
+        # 带本人订单的咨询仍可查单并检索，最终只回答政策，不签发申请草稿。
+        if not inputs:
+            inputs = {"policy_keys": ["returns.review"], "policy_facts": {}}
+        route = "after_sales" if order_id and business.owns_order(state.get("user_id"), order_id) else "knowledge"
+    elif inputs and route != "refund_flow":
+        route = "knowledge"
     tag_intent(intent, conf)   # ch09:意图进当前 trace 的 metadata+tag,Cost Control 按意图分堆
-    return {"intent": intent, "intent_confidence": conf, "route": route,
+    return {**inputs, "intent": intent, "intent_confidence": conf, "route": route,
             "trace": {"intent": intent, "intent_confidence": conf, "route": route}}
 
 
-async def retrieve_knowledge(state) -> dict:
+_QUERY_KEYS = re.compile(
+    r"[A-Za-z]+[A-Za-z0-9_-]*|\d+(?:\.\d+)?|不|没|未|无|非|别|勿|禁|否|"
+    r"[零〇一二两三四五六七八九十百千万亿半点]{1,16}\s*"
+    r"(?:毫升|公斤|千克|厘米|毫米|小时|分钟|工作日|个月|积分|[升克斤米瓦度秒分天日周月年元块次件单笔款个只层重档张回])"
+)
+
+
+async def retrieve_knowledge(state, *, fusion: str = "baseline") -> dict:
     """知识类强制检索(复用 ch03/04 检索器):产出编号证据 + 证据强弱信号。
     ch09 把 ch05 最简机械闸升级成正式置信度闸(四信号加权,阈值评估集校准),
     闸位不动:检索后、进 Agent 前。快照规则:只要走了检索就存 Top3 快照——
     闸不过随落池写库;闸都过留在 state 供事后 👎 回捞(踩的往往是「检到了但答砸」)。"""
     query_raw = _user_text(state)
-    u = await query_understanding.understand(query_raw)
-    query = u["standard"]
-    bm25_text = query + (" " + " ".join(u["expanded"]) if u["expanded"] else "")
-
-    hits = await retrieval.search_knowledge(
-        query, strategy="hybrid_rerank", bm25_text=bm25_text)
-    conf = compute_evidence_confidence(hits)
+    if state.get("policy_keys"):
+        return {"trace": {"forced_rag": True}}
+    inputs = policy_input(query_raw, state.get("resolved_query", ""))
+    if inputs:
+        return {**inputs, "trace": {"forced_rag": True}}
+    if fusion == "baseline":
+        u = await query_understanding.understand(query_raw)
+        query = u["standard"]
+        bm25_text = query + (" " + " ".join(u["expanded"]) if u["expanded"] else "")
+        hits = await retrieval.search_knowledge(
+            query, strategy="hybrid_rerank", bm25_text=bm25_text)
+    else:
+        query = state["resolved_query"]
+        changed = _QUERY_KEYS.findall(query_raw) != _QUERY_KEYS.findall(query)
+        hits = await retrieval.search_knowledge(
+            query, fusion=fusion, original=query_raw if changed else None)
+    hits = ordinary_hits(hits)
+    by_score = hits if fusion == "baseline" else sorted(hits, key=lambda h: h["rerank_score"], reverse=True)
+    conf = compute_evidence_confidence(by_score)
     base = {"evidence_confidence": conf.score,
             "retrieved_snapshot": snapshot_from_hits(hits)}
 
@@ -236,20 +271,13 @@ _KNOWLEDGE_EVIDENCE_HINT = (
 
 
 def _turn_context(state) -> str:
-    """本轮才有的材料:检索证据 + 退款路的订单数据。没有就返回空串。
-
-    顺序不能反:REFUND_JUDGE_HINT 的措辞是「下面给出该订单数据与检索到的退换货政策证据」,
-    它假设证据已在前文给过。"""
     parts = []
     ss = memory.summary_system(state.get("summary"))
     if ss is not None:
         parts.append("\n\n" + ss.content)     # 摘要排最前:它讲的是更早发生的事
     if state.get("evidence"):
         parts.append(_KNOWLEDGE_EVIDENCE_HINT + state["evidence"])
-    if state.get("route") == "refund_flow":
-        parts.append(REFUND_JUDGE_HINT + json.dumps(state.get("order_data", {}), ensure_ascii=False))
-    return "".join(parts)     # 三段文本逐字沿用原来的常量,一个字都不改:这次只挪位置,
-                              # 措辞一起动的话出了问题分不清是缓存改动还是提示词改动
+    return "".join(parts)
 
 
 TURN_CTX_ID = "turn-ctx"   # 哨兵:日志里据此把注入块跟真实用户消息分开。只能用 id 不能用 name
@@ -317,6 +345,8 @@ async def main_agent(state, config=None) -> dict:
     注:streaming=True 下 ChatOpenAI 默认不回传 usage_metadata;usage 回传已在
     get_chat_model 统一收口(ch09 stream_usage=True),这里不再单独 bind。"""
     specs = await registry.get_all_specs()   # ch08 现问现拿:内置+MCP 合并清单,每轮现拉
+    if state.get("evidence_strong"):
+        specs = [s for s in specs if s.name not in ("query_faq", "submit_refund")]
     model = get_chat_model(streaming=True).bind_tools([s.tool for s in specs])
     msgs = _agent_messages(state)
     _log_model_context(state, msgs)   # ch07:摘要+滑窗进日志,验收 tail -f 可见
@@ -329,60 +359,100 @@ async def main_agent(state, config=None) -> dict:
     logger.info("agent_step conv=%s step=%s input=%s cache_read=%s total=%s",
                 state.get("conversation_id"), state.get("steps", 0) + 1,
                 usage.get("input_tokens", 0), cached, used)
-    return {"messages": [ai],
-            "steps": state.get("steps", 0) + 1,
-            "tokens_used": state.get("tokens_used", 0) + used}
+    usage_update = {"steps": state.get("steps", 0) + 1, "tokens_used": state.get("tokens_used", 0) + used}
+    # 工具选择前模型可能已生成报价。受管调用直接转入政策节点，草稿不进入 checkpoint。
+    faq = " ".join(str(tc["args"].get("keyword", "")) for tc in ai.tool_calls if tc["name"] == "query_faq")
+    if faq or (not state.get("evidence_strong") and not ai.tool_calls):
+        inputs = policy_input(_user_text(state), faq or ai.text)
+        if inputs:
+            return {**usage_update, **inputs}
+    if ai.tool_calls:
+        ai = ai.model_copy(update={"content": ""})
+    return {**usage_update, "messages": [ai]}
+
+
+def _ticket_call(calls):
+    spec = registry.get_builtin_spec("create_ticket")
+    return next((tc for tc in calls if tc["name"] == "create_ticket"
+                 and spec is not None and engine.validate_args(spec, tc["args"]) is None), None)
+
+
+def _preview(tc):
+    return {"ticket_type": tc["args"]["ticket_type"], "description": tc["args"]["description"].strip()}
+
+
+def retry_card(state):
+    """只从本轮尚未应答的工具调用还原预览。"""
+    calls = getattr(state["messages"][-1], "tool_calls", None)
+    ticket = _ticket_call(calls) if calls else None
+    if ticket:
+        return {"type": "confirm_ticket", "preview": _preview(ticket),
+                "operation_id": state["operation_id"], "retry": True}
+
+
+async def prepare_ticket(state) -> dict:
+    """先持久化首个有效预览。下一节点中断重跑时不再发号。"""
+    calls = state["messages"][-1].tool_calls
+    if any(tc["name"] == "submit_refund" for tc in calls):
+        return {}
+    tc = _ticket_call(calls)
+    if tc is None:
+        return {}
+    op = await operations.issue(state["user_id"], state["conversation_id"], state["source_message_id"],
+                                "confirm_ticket", dict(_preview(tc), tool_call_id=tc["id"]))
+    return {"operation_id": op}
 
 
 async def agent_tools(state) -> dict:
-    """ReAct 行动步(ch08):一切工具经统一执行引擎。create_ticket(唯一写操作)走确认流——
-    参数齐则节点顶部 interrupt 推工单预览(interrupt 前只做纯计算,resume 重跑安全,照 fetch_order
-    范式);参数缺则交引擎按「校验拦下」回灌,模型自然向用户追问,不弹卡。
-    submit_refund 仍拦成前端退款表单(ch06 语义不变)。"""
+    """确认卡与原申请一致才执行。无有效预览的建单请求由引擎拦下。"""
     last = state["messages"][-1]
     cid = state.get("conversation_id", 0)
     uid = state.get("user_id", "")
+    refund = next((tc for tc in last.tool_calls if tc["name"] == "submit_refund"), None)
+    if refund:
+        raw = _user_text(state)
+        current = state.get("order_id") or _extract_order_id(raw)
+        valid = (current == refund["args"].get("order_id") and business.owns_order(uid, current)
+                 and wants_refund(raw) and not re.search(r"换货|保修|维修|换新", raw))
+        messages = [ToolMessage(
+            content="转入退款资格核验。" if valid and tc is refund else "未执行，需先核实退款申请和订单。",
+            tool_call_id=tc["id"], name=tc["name"], status="success" if valid and tc is refund else "error")
+            for tc in last.tool_calls]
+        if valid:
+            return {"messages": messages, "route": "refund_flow", "order_id": current}
+        return {"messages": messages, "suggested_actions": [
+            {"type": "select_order", "orders": business.list_user_orders(uid)}]}
+
     specs = {s.name: s for s in await registry.get_all_specs()}   # ch08:执行侧同样现拉
 
-    # 建工单确认:先纯校验(无副作用),参数齐才 interrupt;resume 回 {"confirmed": bool}
-    ticket_calls = [tc for tc in last.tool_calls if tc["name"] == "create_ticket"]
-    tspec = specs.get("create_ticket")
-    decision = None
-    if ticket_calls and tspec is not None \
-            and engine.validate_args(tspec, dict(ticket_calls[0].get("args") or {})) is None:
-        first_args = ticket_calls[0]["args"]
-        decision = interrupt({"type": "confirm_ticket",
-                              "preview": {"ticket_type": first_args.get("ticket_type", "咨询"),
-                                          "description": first_args.get("description", "")}})
+    op = state.get("operation_id")
+    ticket = _ticket_call(last.tool_calls) if op else None
+    receipt = None
+    if ticket:
+        preview = _preview(ticket)
+        card = {"type": "confirm_ticket", "preview": preview, "operation_id": op}
+        if state["route"] == "retry_ticket":
+            card["retry"] = True
+        decision = interrupt(card)
+        if (not isinstance(decision, dict) or decision.get("operation_id") != op
+                or type(decision.get("confirmed")) is not bool):
+            raise operations.OperationConflict
 
     tool_msgs = []
     actions = list(state.get("suggested_actions", []))
     not_owned = False        # 这一轮有没有人报了不属于自己的订单号
     for tc in last.tool_calls:
-        if tc["name"] == "submit_refund":
-            # submit_refund 在这里就被拦成前端表单、不进执行引擎,所以工具内那道归属校验
-            # 对它不生效,得在拦截之前判一次。不然退款入口就成了绕过校验的后门。
-            if not business.owns_order(uid, str(tc["args"].get("order_id") or "")):
-                not_owned = True
-                tool_msgs.append(ToolMessage(
-                    content="没有找到这位用户的这笔订单,本次不发起退款。请如实告知没查到,"
-                            "并让用户从下面列出的订单里选一笔,不要再调用任何工具。",
-                    tool_call_id=tc["id"], name="submit_refund", status="error"))
-                continue
-            actions.append({"type": "refund_form",
-                            "draft": {"order_id": tc["args"].get("order_id", ""),
-                                      "reason": tc["args"].get("reason")}})
-            tool_msgs.append(ToolMessage(
-                content="已把『提交退款工单』选项交给用户确认。请用一句话说明这一单可以退款并停止,不要再调用任何工具。",
-                tool_call_id=tc["id"], name="submit_refund"))
-        elif tc["name"] == "create_ticket" and decision is not None:
-            if tc is ticket_calls[0]:
-                # resume 值形状守卫:同一 resume 端点服务两种中断,错配(如传了 order_id 字符串)
-                # 一律按未确认处理——宁可让用户重来,不让节点炸
-                if isinstance(decision, dict) and decision.get("confirmed"):
-                    run = await engine.execute_tool_call(tc, cid, specs, confirmed=True,
-                                                        user_id=uid)
+        if tc["name"] == "create_ticket" and ticket is not None:
+            if tc is ticket:
+                if decision["confirmed"]:
+                    run = await engine.execute_tool_call(tc, cid, specs, confirmed=True, user_id=uid,
+                                                         operation_id=op)
+                    receipt = await operations.lookup(uid, cid, op, "confirm_ticket", require_active=True)
+                    if receipt is None:
+                        # 写工具不自动重试。事务仍为 PENDING 才允许用户重新决定。
+                        return {"route": "retry_ticket"}
                 else:
+                    receipt = await operations.finish(uid, cid, op, "confirm_ticket", preview, False)
                     run = await engine.execute_tool_call(
                         tc, cid, specs, confirmed=False, user_id=uid,
                         deny_note="用户在工单预览卡片上点了取消,本次不建单。请勿再发起,除非用户再次明确要求。")
@@ -392,7 +462,7 @@ async def agent_tools(state) -> dict:
                                              tool_call_id=tc["id"], name="create_ticket",
                                              status="error"))
         else:
-            # 含参数缺失的 create_ticket(decision is None):引擎校验拦下,错误说明回灌
+            # 含参数缺失的 create_ticket，交引擎校验拦下。
             run = await engine.execute_tool_call(tc, cid, specs, user_id=uid)
             if tc["name"] == "query_order" and not business.owns_order(
                     uid, str((tc.get("args") or {}).get("order_id") or "")):
@@ -402,6 +472,9 @@ async def agent_tools(state) -> dict:
     if not_owned:
         actions.append({"type": "select_order", "orders": business.list_user_orders(uid)})
     out = {"messages": tool_msgs}
+    if receipt is not None:
+        out["answer"] = receipt.text
+        tool_msgs.append(AIMessage(content=receipt.text))
     if actions:
         out["suggested_actions"] = actions
     return out
@@ -412,6 +485,8 @@ def resolve_answer(state) -> str:
     if state.get("answer"):
         return state["answer"]
     for m in reversed(state.get("messages", [])):
+        if isinstance(m, HumanMessage):
+            break
         if isinstance(m, AIMessage):
             content = m.content
             if isinstance(content, str):

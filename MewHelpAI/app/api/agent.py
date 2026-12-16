@@ -5,7 +5,7 @@
 import logging
 
 from fastapi import APIRouter, HTTPException
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.graph import runtime
@@ -19,7 +19,9 @@ router = APIRouter()
 def _views_from_state(state):
     """从终态 messages 重建工具调用/结果轨迹(供评估/单测看模型选了什么工具)。"""
     calls, results = [], []
-    for m in state.get("messages", []):
+    messages = state.get("messages", [])
+    start = next((i + 1 for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage)), 0)
+    for m in messages[start:]:
         if isinstance(m, AIMessage) and m.tool_calls:
             for tc in m.tool_calls:
                 calls.append(ToolCallView(id=tc["id"], name=tc["name"], args=tc["args"]))
@@ -36,6 +38,8 @@ async def run_agent(req: AgentRequest) -> AgentResponse:
         out = await runtime.run_turn(req.user_id, req.message, req.conversation_id)
     except runtime.ConversationNotFound:
         raise HTTPException(status_code=404, detail="会话不存在")
+    except runtime.CheckpointError:
+        raise HTTPException(status_code=503, detail="无法继续本次对话，请开启新会话。原申请回执可在历史中查看")
     except SQLAlchemyError:
         logger.exception("数据库错误 user_id=%s", req.user_id)
         raise HTTPException(status_code=503, detail="数据库暂时不可用,请稍后重试")
@@ -48,6 +52,7 @@ async def run_agent(req: AgentRequest) -> AgentResponse:
     return AgentResponse(
         conversation_id=out["conversation_id"],
         answer=resolve_answer(state),
+        citations=state["citations"],
         tool_calls=calls,
         tool_results=results,
         suggested_actions=runtime.dedup_actions(state.get("suggested_actions", [])),

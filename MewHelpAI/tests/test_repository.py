@@ -2,7 +2,10 @@
 # 后端八股网站：xiaolincoding.com
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
-from app.db import repository as repo
+import asyncio
+import re
+
+from app.db import operations, repository as repo
 from app.db.models import Conversation, Ticket
 
 
@@ -26,12 +29,29 @@ async def test_append_and_list_messages_in_order(db_session_factory, db_clean):
 async def test_create_ticket_writes_and_flips_conversation_status(db_session_factory, db_clean):
     cid = await repo.create_conversation("u1")
     no = await repo.create_ticket(cid, "要退货", "售后")
-    assert no.startswith("T")
+    assert re.fullmatch(r"T\d{24}", no)
     async with db_session_factory() as s:
         t = await s.get(Ticket, no)
         assert t.ticket_type == "售后" and t.status == "待处理"
         conv = await s.get(Conversation, cid)
         assert conv.status == "已转人工"          # 会话状态流转
+
+
+async def test_ticket_replay_preserves_old_number(db_session_factory):
+    cid = await repo.create_conversation("u")
+    old = "T20261214110000001"
+    async with db_session_factory.begin() as session:
+        session.add(Ticket(ticket_no=old, conversation_id=cid, description="旧工单", ticket_type="售后"))
+    mid = await repo.append_message(cid, "user", "换货")
+    ids = await asyncio.gather(*(operations.issue("u", cid, mid, "ticket_form", {}) for _ in range(3)))
+    assert len(set(ids)) == 1
+    data = {"ticket_type": "售后", "description": "换货"}
+    receipts = await asyncio.gather(*(operations.finish("u", cid, op, "ticket_form", data, True) for op in ids))
+    assert sum(not r.replayed for r in receipts) == 1
+    assert len({r.ticket_no for r in receipts}) == 1
+    async with db_session_factory() as session:
+        assert (await session.get(Ticket, old)).description == "旧工单"
+        assert (await session.get(Ticket, receipts[0].ticket_no)).description == "换货"
 
 
 # ---- ch07 会话上下文管理 ----

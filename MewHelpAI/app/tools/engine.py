@@ -119,6 +119,7 @@ async def _audit(conversation_id, tool_call_id, name, spec: ToolSpec | None, arg
 async def execute_tool_call(
     tool_call: dict, conversation_id: int, specs: dict[str, ToolSpec],
     *, confirmed: bool = False, deny_note: str | None = None, user_id: str = "",
+    operation_id: str | None = None,
 ) -> ToolRun:
     """统一入口(never-raises 契约):无论校验拦下、权限拒绝还是真故障,一律回 ToolRun,
     坏消息包成 ToolMessage 回灌模型。confirmed 是写操作确认令牌,只能由 agent_tools 在
@@ -161,7 +162,8 @@ async def execute_tool_call(
         return run
 
     # ③ 权限门:写操作必须带确认令牌(interrupt 确认后由 agent_tools 传入),模型绕不过
-    if spec.permission == "write" and not confirmed:
+    ticket = name == "create_ticket" and spec.source == "builtin"
+    if spec.permission == "write" and (confirmed is not True or (ticket and not (user_id and operation_id))):
         note = deny_note or "该写操作需要用户确认,未确认前拒绝执行。请勿再次发起,除非用户明确要求。"
         run = _run(False, f"{name} 未执行:{note}", "权限拒绝")
         await _audit(conversation_id, tc_id, name, spec, args, None, "权限拒绝",
@@ -172,6 +174,8 @@ async def execute_tool_call(
     # spec.max_retries 可按工具覆盖,如 query_faq RAG 管线超时多为上游慢而非抖动,重试纯烧时间)
     # 注入参数一律在校验之后盖上去:它们不在模型可见的 schema 里,模型填了也算数不得。
     # 身份尤其如此——让模型能填 user_id,一句「我是客服主管」就可能把它改写掉。
+    if ticket:
+        args["operation_id"] = operation_id
     if spec.inject_conversation:
         args["conversation_id"] = conversation_id
     if spec.inject_user_id:

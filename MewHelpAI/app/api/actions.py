@@ -6,17 +6,20 @@ import json
 import logging
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.db import repository
+from app.db import operations
+from app.graph.refund import message
 from app.graph import runtime
 from app.schemas.actions import (
     CreateRefundRequest,
     CreateRefundResponse,
     CreateTicketRequest,
     CreateTicketResponse,
+    RefundPreviewRequest,
+    RefundPreviewResponse,
     ResumeRequest,
 )
 
@@ -30,39 +33,79 @@ def _sse(payload: dict) -> str:
 
 @router.post("/api/actions/create-ticket", response_model=CreateTicketResponse)
 async def create_ticket_action(req: CreateTicketRequest) -> CreateTicketResponse:
-    """建工单按钮:用户点了才写 tickets 表(复用 ch02 工单能力)。转人工是另一件事,纯前端。"""
+    receipt = await _action_result(operations.finish(
+        req.user_id, req.conversation_id, req.operation_id, "ticket_form",
+        {"description": req.description, "ticket_type": req.ticket_type}, True))
+    return CreateTicketResponse(ticket_no=receipt.ticket_no, status=receipt.message,
+                                operation_id=receipt.operation_id, replayed=receipt.replayed)
+
+
+async def _action_result(action):
     try:
-        ticket_no = await repository.create_ticket(
-            req.conversation_id, req.description, req.ticket_type)
-    except SQLAlchemyError:
-        logger.exception("建工单失败 conv=%s", req.conversation_id)
-        raise HTTPException(status_code=503, detail="工单系统暂时不可用,请稍后重试")
-    return CreateTicketResponse(ticket_no=ticket_no)
+        return await action
+    except operations.OperationNotFound:
+        raise HTTPException(404, "未找到对应的申请")
+    except operations.OperationConflict:
+        raise HTTPException(409, "申请已变更或失效，请核对原申请")
+    except (SQLAlchemyError, TimeoutError, runtime.CheckpointError):
+        logger.exception("申请服务不可用")
+        raise HTTPException(503, "暂时无法核实申请状态，请沿用原申请重试")
+
+
+@router.post("/api/actions/refund-preview", response_model=RefundPreviewResponse)
+async def preview_refund(req: RefundPreviewRequest) -> RefundPreviewResponse:
+    decision, snapshot, at, scope, revision, operation_id = await _action_result(operations.preview(req))
+    return RefundPreviewResponse(**vars(decision), message=message(decision, snapshot, at, scope),
+                                 revision=revision, operation_id=operation_id)
 
 
 @router.post("/api/actions/create-refund", response_model=CreateRefundResponse)
-async def create_refund_action(req: CreateRefundRequest) -> CreateRefundResponse:
-    """退款表单提交:写 tickets(ticket_type='退款'),描述带订单号 + 固定类目原因。复用 ch02 工单能力。"""
-    desc = f"退款申请 订单号={req.order_id} 原因={req.reason}"
-    try:
-        ticket_no = await repository.create_ticket(req.conversation_id, desc, "退款")
-    except SQLAlchemyError:
-        logger.exception("退款单创建失败 conv=%s", req.conversation_id)
-        raise HTTPException(status_code=503, detail="退款系统暂时不可用,请稍后重试")
-    return CreateRefundResponse(ticket_no=ticket_no)
+async def submit_refund_request(req: CreateRefundRequest) -> CreateRefundResponse:
+    payload = req.model_dump(exclude={"user_id", "conversation_id", "operation_id", "confirmed"})
+    receipt = await _action_result(operations.finish(
+        req.user_id, req.conversation_id, req.operation_id, "refund", payload, req.confirmed))
+    return CreateRefundResponse(ticket_no=receipt.ticket_no, status=receipt.message,
+                                operation_id=receipt.operation_id, replayed=receipt.replayed)
+
+
+async def _locked_resume(req: ResumeRequest):
+    # request 作用域的依赖在 SSE 发完或连接断开后退出，覆盖流前检查和 checkpoint 写入。
+    async with runtime.conversation_guard(req.conversation_id):
+        yield req
 
 
 @router.post("/api/actions/resume")
-async def resume_action(req: ResumeRequest):
-    """中断续跑(SSE,事件与 /api/chat 同构):订单选择器点选回 order_id;
-    工单预览卡回 confirmed(ch08,resume 值为 {"confirmed": bool},agent_tools 按此放行/拒绝)。"""
-    if req.order_id is None and req.confirmed is None:
-        raise HTTPException(status_code=400, detail="order_id 与 confirmed 至少传一个")
-    resume_value = req.order_id if req.order_id is not None else {"confirmed": bool(req.confirmed)}
+async def resume_action(req: ResumeRequest = Depends(_locked_resume)):
+    receipt = None
+    restored = None
+    resume_value = req.order_id
+    if req.confirmed is not None:
+        receipt = await _action_result(operations.lookup(
+            req.user_id, req.conversation_id, req.operation_id, "confirm_ticket", require_active=True))
+        if receipt:
+            if (receipt.status == "SUCCEEDED") != req.confirmed:
+                raise HTTPException(409, "该申请已处理，不能更改决定")
+        else:
+            restored = await _action_result(runtime.check_confirmation(req.user_id, req.conversation_id, req.operation_id))
+            resume_value = {"confirmed": req.confirmed, "operation_id": req.operation_id}
+    else:
+        await _action_result(runtime.check_selection(req.user_id, req.conversation_id, req.interrupt_id, req.order_id))
+
+    async def events():
+        if receipt:
+            await runtime.settle_receipt(req.user_id, req.conversation_id, receipt)
+            for event in runtime.receipt_events(req.conversation_id, receipt):
+                yield event
+        elif restored:
+            yield {"type": "interrupt", "kind": "confirm_ticket", "conversation_id": req.conversation_id,
+                   "operation_id": req.operation_id, "preview": restored["preview"], "retry": True}
+        else:
+            async for event in runtime.stream_resume(req.conversation_id, resume_value):
+                yield event
 
     async def event_stream() -> AsyncIterator[str]:
         try:
-            async for ev in runtime.stream_resume(req.conversation_id, resume_value):
+            async for ev in events():
                 if ev["type"] == "tool":
                     yield _sse({"event": "tool", "name": ev["name"]})
                 elif ev["type"] == "delta":
@@ -83,7 +126,7 @@ async def resume_action(req: ResumeRequest):
         except Exception:
             logger.exception("续跑失败 conv=%s", req.conversation_id)
             yield "event: error\n"
-            yield _sse({"message": "上游暂时不可用,请稍后重试"})
+            yield _sse({"message": "暂时无法核实，请沿用原申请重试"})
             return
         yield "data: [DONE]\n\n"
 

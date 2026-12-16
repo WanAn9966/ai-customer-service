@@ -7,6 +7,15 @@ import pytest
 from app.graph import runtime
 
 
+@pytest.mark.parametrize("ticket, message, text", [
+    ("T123", "已转人工", "已转人工，工单号 T123"), (None, "已取消建单", "已取消建单")])
+def test_receipt_events_keep_original_result(ticket, message, text):
+    from app.db.operations import Receipt
+    receipt = Receipt("op", "SUCCEEDED" if ticket else "CANCELLED", ticket, True, message)
+    assert runtime.receipt_events(7, receipt) == [
+        {"type": "delta", "text": text}, {"type": "done", "conversation_id": 7}]
+
+
 @pytest.fixture()
 def no_summary_task(monkeypatch):
     """屏蔽 ch07 轮后摘要触发(会读真库);触发逻辑本身在 test_summarizer.py 测。"""
@@ -23,6 +32,7 @@ def test_graph_input_resets_per_turn_output_channels():
     assert inp["suggested_actions"] == []
     assert inp["evidence"] == "" and inp["evidence_strong"] is False
     assert inp["citations"] == []
+    assert inp["policy_version"] is None and inp["policy_keys"] == [] and inp["policy_facts"] == {}
     assert inp["steps"] == 0 and inp["tokens_used"] == 0
     assert [m.content for m in inp["messages"]] == ["hi"]  # 本轮新消息(reducer 追加进历史)
     assert inp["messages"][0].id == "db-1"                 # ch07:用户消息带 DB 锚点
@@ -98,6 +108,7 @@ async def test_stream_turn_maps_events(monkeypatch, no_summary_task):
 
     class FakeGraph:
         async def astream(self, inp, config, stream_mode=None):
+            yield ("updates", {"retrieve_knowledge": {"evidence_strong": True, "citations": [{"n": 1}]}})
             # messages 模式:main_agent 的 token
             yield ("messages", (AIMessage("已"), {"langgraph_node": "main_agent"}))
             yield ("messages", (AIMessage("发货"), {"langgraph_node": "main_agent"}))
@@ -106,7 +117,6 @@ async def test_stream_turn_maps_events(monkeypatch, no_summary_task):
             # updates 模式:工具帧 + citations + actions
             yield ("updates", {"agent_tools": {"messages": [
                 ToolMessage(content="{}", tool_call_id="1", name="query_logistics")]}})
-            yield ("updates", {"retrieve_knowledge": {"citations": [{"n": 1}]}})
             yield ("updates", {"complaint_reply": {"answer": "抱歉",
                     "suggested_actions": [{"type": "transfer_human"}]}})
 
@@ -162,12 +172,14 @@ async def test_stream_turn_dedups_actions_before_emitting(monkeypatch, no_summar
 
 @pytest.mark.asyncio
 async def test_stream_turn_emits_interrupt_event(monkeypatch, no_summary_task):
+    persisted = []
     async def fake_create(uid): return 9
     async def fake_append(cid, role, content=None, **k): return 1
     monkeypatch.setattr(runtime.repository, "create_conversation", fake_create)
     monkeypatch.setattr(runtime.repository, "append_message", fake_append)
 
     class Intr:
+        id = "original"
         def __init__(self, value): self.value = value
 
     class FakeGraph:
@@ -175,11 +187,17 @@ async def test_stream_turn_emits_interrupt_event(monkeypatch, no_summary_task):
             yield ("updates", {"fetch_order": None})
             yield ("updates", {"__interrupt__": (Intr(
                 {"type": "select_order", "orders": [{"order_id": "1001"}]}),)})
+            persisted.append(9)  # graph/checkpointer finishes after yielding the update
 
     monkeypatch.setattr(runtime, "get_graph", lambda: FakeGraph())
-    events = [e async for e in runtime.stream_turn("u1", "我要退款", None)]
+    events = []
+    async for event in runtime.stream_turn("u1", "我要退款", None):
+        if event["type"] == "interrupt":
+            assert persisted == [9]
+        events.append(event)
     intr = [e for e in events if e["type"] == "interrupt"]
     assert intr and intr[0]["kind"] == "select_order"
+    assert intr[0]["interrupt_id"] == "original"
     assert intr[0]["orders"] == [{"order_id": "1001"}]
     assert intr[0]["conversation_id"] == 9   # 中断带会话号供前端续跑(无 done 帧)
 
@@ -201,3 +219,12 @@ async def test_resume_turn_drives_command(monkeypatch, no_summary_task):
     out = await runtime.resume_turn(5, "1001")
     assert seen["is_command"] and seen["resume"] == "1001"
     assert out["conversation_id"] == 5 and out["state"]["answer"] == "这一单可以退款"
+
+
+def test_agent_views_ignore_previous_turn():
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from app.api.agent import _views_from_state
+
+    prior = AIMessage("", tool_calls=[{"id": "old", "name": "query_faq", "args": {"keyword": "运费"}}])
+    result = ToolMessage("运费10元", tool_call_id="old", name="query_faq")
+    assert _views_from_state({"messages": [prior, result, HumanMessage("这次呢")]}) == ([], [])

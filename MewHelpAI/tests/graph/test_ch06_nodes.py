@@ -17,8 +17,8 @@ async def test_classify_intent_writes_confidence_and_route(monkeypatch):
                                        "resolved_query": "蓝牙耳机还能申请退货吗"})
     assert out["intent"] == "退款退货"
     assert out["intent_confidence"] == 0.83
-    assert out["route"] == "refund_flow"                 # 退款退货 → refund_flow
-    assert out["trace"]["route"] == "refund_flow"
+    assert out["route"] == "knowledge"  # 仅询问条件，改写中的“申请”不能替用户发起操作
+    assert out["trace"]["route"] == "knowledge"
     assert out["trace"]["intent_confidence"] == 0.83     # 不覆盖 confidence_check 的 confidence 键
 
 
@@ -129,7 +129,7 @@ def test_list_user_orders_stable_and_queryable():
 async def test_retrieve_policy_expands_dedups_merges(monkeypatch):
     async def fake_expand(q):
         return ["退货政策", "无理由退换货", "退货时限"]
-    # 三条 query 各自召回:id=1 在两条里出现(取高分 0.9),id=2 只在一条
+    # 三条 query 各自召回:id=1 在两条里出现,id=2 只在一条
     per_query = {
         "退货政策": [{"id": 1, "question": "退货", "answer": "7天无理由", "rerank_score": 0.7,
                      "section_path": "政策/退货", "content_type": "policy"}],
@@ -143,14 +143,11 @@ async def test_retrieve_policy_expands_dedups_merges(monkeypatch):
         return per_query.get(q, [])
     monkeypatch.setattr(nodes.query_understanding, "expand_queries", fake_expand)
     monkeypatch.setattr(nodes.retrieval, "search_knowledge", fake_search)
-    monkeypatch.setattr(nodes.retrieval, "arrange_head_tail", lambda h: h)
 
     out = await nodes.retrieve_policy({"resolved_query": "这个订单能退吗",
                                        "order_data": {"status": "已签收"}})
-    assert len(out["citations"]) == 2                    # id=1 去重(取 0.9)+ id=2
-    ids = [c["id"] for c in out["citations"]]
-    assert ids == [1, 2]                                 # 按 rerank_score 降序(0.9, 0.6)
-    assert "[1]" in out["evidence"] and "[2]" in out["evidence"]
+    assert "citations" not in out and "evidence" not in out  # 候选未审核，禁止原样引用
+    assert "returns.window" in out["policy_keys"]
     assert out["trace"]["retrieve_policy"]["hits"] == 2
     assert out["trace"]["retrieve_policy"]["queries"] == ["退货政策", "无理由退换货", "退货时限"]
 
@@ -158,19 +155,20 @@ async def test_retrieve_policy_expands_dedups_merges(monkeypatch):
 # ---- Task 9: submit_refund 拦截 + _agent_messages refund 适配 ----
 
 @pytest.mark.asyncio
-async def test_agent_tools_intercepts_submit_refund():
+async def test_agent_tools_rejects_another_owned_order():
     uid = "u1"
     mine = nodes.business.list_user_orders(uid)[0]["order_id"]
     ai = AIMessage(content="", tool_calls=[
         {"id": "r1", "name": "submit_refund", "args": {"order_id": mine, "reason": None}}])
-    out = await nodes.agent_tools({"messages": [ai], "user_id": uid})
-    assert out["suggested_actions"] == [{"type": "refund_form", "draft": {"order_id": mine, "reason": None}}]
+    out = await nodes.agent_tools({"messages": [HumanMessage("订单2002要退款"), ai], "user_id": uid})
+    assert [a["type"] for a in out["suggested_actions"]] == ["select_order"]
+    assert out["messages"][0].status == "error"
     tm = out["messages"][0]
     assert tm.name == "submit_refund"                       # 合成 ToolMessage 促收敛
     assert "退款" in tm.content
 
 
-def test_agent_messages_injects_order_and_policy_on_refund():
+def test_agent_messages_never_delegate_refund_decisions():
     msgs = nodes._agent_messages({
         "route": "refund_flow",
         "order_data": {"order_id": "1001", "status": "已签收", "product": "猫粮 5kg"},
@@ -180,9 +178,7 @@ def test_agent_messages_injects_order_and_policy_on_refund():
     assert "7天无理由" not in msgs[0].content and "猫粮 5kg" not in msgs[0].content  # 不进 system
     ctx = msgs[-1].content                                   # 本轮材料紧跟用户那句
     assert "7天无理由" in ctx                                 # 政策证据
-    assert "猫粮 5kg" in ctx and "submit_refund" in ctx       # 订单数据 + 判定指令
-    # 顺序不能反:REFUND_JUDGE_HINT 的措辞假设证据已在前文给过
-    assert ctx.index("7天无理由") < ctx.index("submit_refund")
+    assert "猫粮 5kg" not in ctx and "submit_refund" not in ctx
 
 
 def test_agent_messages_knowledge_path_still_injects_evidence():
