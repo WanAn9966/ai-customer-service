@@ -250,6 +250,8 @@ async def _new_turn(user_id, message, conversation_id):
         if conversation_id is not None:
             _, summary, upto, layer1 = await _ensure_conversation(user_id, cid)
             snap = await _snapshot(cid)
+            if not snap.values and await repository.count_messages_after(cid, None):
+                raise CheckpointError
             # 选单只存在于 checkpoint，新的图输入自动替换。写操作先核实业务结果。
             op = snap.values.get("operation_id")
             if op and (snap.interrupts or not snap.values.get("answer")):

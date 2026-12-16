@@ -248,12 +248,20 @@ async def test_lost_checkpoint_does_not_hide_receipt(disk, body, corrupt):
     await replay(disk, body, ticket)
     response = await disk.get(f"/api/conversations/{cid}/messages?user_id=u")
     assert response.json()["items"][0]["receipt"]["ticket_no"] == ticket
-    if corrupt:
-        message = {"user_id": "u", "message": "另一个问题", "conversation_id": cid}
-        assert (await disk.post("/api/agent", json=message)).status_code == 503
-        assert "新会话" in (await disk.post("/api/chat", json=message)).text
-        assert len(await repository.list_messages(cid)) == 2
+    message = {"user_id": "u", "message": "另一个问题", "conversation_id": cid}
+    response = await disk.post("/api/agent", json=message)
+    assert response.status_code == 503 and "新会话" in response.json()["detail"]
+    assert "新会话" in (await disk.post("/api/chat", json=message)).text
+    assert len(await repository.list_messages(cid)) == 2
     await check_result(body, ["成功"])
+
+
+async def test_empty_conversation_can_start_without_checkpoint(disk):
+    cid = await repository.create_conversation("u")
+    _, end = parse_sse(await disk.post("/api/chat", json={
+        "user_id": "u", "message": "基础运费多少？", "conversation_id": cid}))
+    assert end == {"event": "done", "conversation_id": cid}
+    assert len(await repository.list_messages(cid)) == 2
 
 
 @pytest.mark.parametrize("kind", ["refund", "ticket"])

@@ -363,7 +363,7 @@ async def main_agent(state, config=None) -> dict:
     # 工具选择前模型可能已生成报价。受管调用直接转入政策节点，草稿不进入 checkpoint。
     faq = " ".join(str(tc["args"].get("keyword", "")) for tc in ai.tool_calls if tc["name"] == "query_faq")
     if faq or (not state.get("evidence_strong") and not ai.tool_calls):
-        inputs = policy_input(_user_text(state) if faq else "", faq or ai.text)
+        inputs = policy_input(_user_text(state), faq or ai.text)
         if inputs:
             return {**usage_update, **inputs}
     if ai.tool_calls:

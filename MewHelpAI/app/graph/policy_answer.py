@@ -75,23 +75,29 @@ def topics(raw: str, resolved: str) -> set[str]:
 def _facts(text: str) -> dict:
     text = re.sub(r"[ \t]", "", text)
     facts = {}
-    # 改址前的地名和未定的候选地址都不能确认附加费。订单金额仍从整句提取。
-    changes = re.split(r"(?:改|换)(?:寄|发|送|到|成|为|地址)|(?:现在|这次)(?:寄|发|送)", text)
+    # 只看最后一次指定的收货地。改址或指定终点前的地名可能只是旧址或发货地。
+    changes = re.split(r"(?:(?:改|换)(?:寄|发|送|到|成|为|地址)|(?:现在|这次)(?:寄|发(?!货)|送)"
+                       r"|(?:发货|寄|发|送)(?:到|往|至)|(?:收货地(?:址)?|目的地)[是为]"
+                       r"|(?:到|至)(?=新疆|西藏|内蒙古|偏远地区))+", text)
     destination = changes[-1]
+    uncertain = r"可能|也许|或|二选一|是否|能否|如果|假如|的话|考虑|打算|计划|准备"
     if len(changes) > 1:
-        modifier = re.split(r"[，,。；;\n]", changes[-2])[-1]
-        if re.search(r"不|没|未|别|可能|也许|或许|是否|能否|如果|假如|考虑|打算|计划|准备", modifier):
+        modifier = re.split(r"[，,。；;\n]|所以|因此|于是", changes[-2])[-1]
+        if re.search(rf"不|没|未|别|{uncertain}", modifier):
             destination = ""
     if re.search(r"[没未]有?(?:定|确定|决定|确认|选好)|待定|(?:地址|目的地|地区)[还尚]?不确定", destination):
         destination = ""
     for part in re.split(r"[，,。；;\n]", destination):
-        if re.search(r"不确定|不清楚|不知道|是否|可能|未确认|不属|不是|非偏远|不算偏远", part):
+        if re.search(r"从|寄件地|始发地|寄出|发出|发货|(?:新疆|西藏)(?:到|至|发|寄|送)", part):
+            continue
+        if re.search(rf"{uncertain}|不确定|不清楚|不知道|未确认|非偏远|不算偏远"
+                     r"|(?:不|没有?|未|别)(?:再|要)?(?:属|是|在|寄|发|送|去)", part):
             continue
         if "内蒙古" in destination:
             if (re.search(r"(?:已划为|确定是|确认是|属于)偏远(?:地区)?(?=的地址|的区域|$)", part)
                     and not re.search(r"不|未|没|如果|疑问", part)):
                 facts["remote"] = True
-        elif re.search(r"新疆|西藏|已划为偏远|属于偏远|偏远地区(?!吗)", part):
+        elif re.search(r"新疆|西藏|已划为偏远|属于偏远|^偏远地区$|(?:在|是|寄|位于)偏远地区(?!吗)", part):
             facts["remote"] = True
     amounts = re.search(r"(\d+(?:\.\d+)?)元.*?(?:券后|优惠后|折后|实付|减后|付了)\D*?(\d+(?:\.\d+)?)元", text)
     if amounts:
@@ -102,7 +108,7 @@ def _facts(text: str) -> dict:
 def policy_input(raw: str, resolved: str, history: str = "") -> dict:
     keys = topics(raw, resolved)
     # 对话中消解结果和客服原话只提示主题，不能替用户确认地址或金额。
-    facts = _facts(raw if history or raw == resolved or topics(raw, "") else raw + "\n" + resolved)
+    facts = _facts(raw)
     followup = re.search(_FOLLOWUP, raw)
     amount_query = _AMOUNT_QUERY.fullmatch(raw) and (followup or re.search(r"多少|几[块元]|金额", raw))
     if history and (amount_query or followup) and not re.search(r"型号|商品|尺寸|价格|[A-Za-z]-", raw):

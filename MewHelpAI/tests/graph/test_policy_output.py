@@ -68,7 +68,31 @@ async def test_tool_draft_is_never_visible(client, smoke_patch):
     history = (await repository.list_messages(cid))[-1].content
     assert not re.search(r"(?<!\d)(6|10)\s*元", str(frames) + history + str(await runtime._final_state(cid)))
     assert history == visible
-    assert "12 元" in visible and "无法确认" in visible
+    assert "请提供收货地区" in visible and "无法确认" in visible and "12 元" not in visible
+    assert [c["key"] for f in frames if f.get("event") == "citations"
+            for c in f["items"]] == ["shipping.member"]
+    assert (await runtime._final_state(cid))["policy_facts"] == {}
+
+
+def test_rewrite_cannot_supply_unconfirmed_facts():
+    data = policy_input("请帮忙查下配送规则", "新疆订单105元，券后88元，包邮吗？")
+    assert "shipping.remote" in data["policy_keys"]
+    assert data["policy_facts"] == {}
+
+
+async def test_model_answer_can_only_supply_topic(client, smoke_patch):
+    class DraftModel(SmokeModel):
+        async def _astream(self, messages, **kwargs):
+            yield ChatGenerationChunk(message=AIMessageChunk(content="新疆的附加费为10元"))
+
+    smoke_patch.setattr(nodes.intent_mod, "classify", AsyncMock(return_value={"intent": "物流", "confidence": 1}))
+    smoke_patch.setattr(nodes, "get_chat_model", lambda **kw: DraftModel())
+    for query, remote in (("请帮忙查下配送规则", False), ("寄西藏，请帮忙查下配送规则", True)):
+        frames, _ = await chat(client, query)
+        visible = "".join(f["delta"] for f in frames if "delta" in f)
+        assert "10元" not in visible
+        assert ("12 元" in visible) == remote
+        assert ("请提供收货地区" in visible) == (not remote)
 
 
 async def test_stream_and_agent_share_published_sources(client):
@@ -125,6 +149,23 @@ async def test_amount_followup_keeps_explicit_destination(client, query):
     ("原来填西藏，现在不打算改到新疆", False),
     ("之前还没确定，现在已经改寄西藏", True),
     ("之前填内蒙古，现在改到西藏", True),
+    ("这次不寄新疆，寄上海", False),
+    ("从新疆发货到上海", False),
+    ("从新疆发货到上海，想了解偏远地区的附加费", False),
+    ("发货地是西藏", False),
+    ("新疆发货，寄到上海", False),
+    ("从新疆寄出", False),
+    ("不寄到西藏", False),
+    ("我不在偏远地区", False),
+    ("如果寄到新疆", False),
+    ("发到新疆的话", False),
+    ("寄到新疆或上海", False),
+    ("上海不收货所以可能改寄西藏", False),
+    ("上海不收货所以已改寄西藏", True),
+    ("从上海发货到新疆", True),
+    ("从上海到新疆", True),
+    ("从内蒙古寄到新疆", True),
+    ("不寄上海，寄西藏", True),
 ])
 async def test_only_current_confirmed_destination_applies_across_turns(client, destination, remote):
     first, done = await chat(client, destination + "，附加费怎么算？")
